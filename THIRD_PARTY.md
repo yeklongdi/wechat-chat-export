@@ -4,8 +4,8 @@
 
 | 本仓库文件 | 来源与版本 | 处理 |
 |---|---|---|
-| `scripts/vendor/wcdb_key_tool_windows.py` | [TANGandXUE/wcdb-key-tool](https://github.com/TANGandXUE/wcdb-key-tool/tree/79f1b5b92e12c66aa281b4a60a3c478b5f547dfa)，`wcdb_key_tool_windows.py` | 原样保留；主流程仅调用只读扫描，并替换结果写出回调 |
-| `scripts/vendor/appmsg.py` | [freanocank/wechat-decrypt](https://github.com/freanocank/wechat-decrypt/tree/f0b3f9f95dda2d954ee3dbe1d139fb1944a5ecfd)，`appmsg.py` | 原样保留 |
+| `scripts/vendor/wcdb_key_tool_windows.py` | [TANGandXUE/wcdb-key-tool](https://github.com/TANGandXUE/wcdb-key-tool/tree/79f1b5b92e12c66aa281b4a60a3c478b5f547dfa)，`wcdb_key_tool_windows.py` | 适配 Windows 文档目录与多账号路径发现。主流程仅调用只读扫描，并替换结果写出回调 |
+| `scripts/vendor/appmsg.py` | [freanocank/wechat-decrypt](https://github.com/freanocank/wechat-decrypt/tree/f0b3f9f95dda2d954ee3dbe1d139fb1944a5ecfd)，`appmsg.py` | 补齐引用字段、过滤群 ID，分离回复与引用摘要 |
 | `scripts/vendor/crypto_backend.py` | 同上，`scripts/common/crypto_backend.py` | 原样保留 |
 | `scripts/vendor/wal_snapshot.py` | 同上，`scripts/common/wal_snapshot.py` | 原样保留 |
 | `scripts/vendor/message.py` | 同上，`message.py` | 移除 `db` 导入和三个依赖数据库的发送方检测函数，保留解码、类型及系统消息解析 |

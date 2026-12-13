@@ -165,6 +165,13 @@ class _Payload:
         return _descendant_node(self.app, *names)
 
     def nested_text(self, scope: ET.Element | None, *names: str) -> str:
+        if scope is not None and _local_name(scope.tag) == "refermsg":
+            # 引用字段缺失时，不能回退到外层卡片或正文里嵌套的同名标签。
+            if names == ("content",):
+                # ElementTree 已还原 XML 实体，保留正文缩进、换行和字面量实体。
+                node = _direct_node(scope, "content")
+                return "".join(node.itertext()) if node is not None else ""
+            return _direct_text(scope, *names)
         value = _descendant_text(scope, *names)
         if value:
             return value
@@ -305,11 +312,21 @@ def parse_app_message(content: str | bytes | None, raw_type=0) -> dict:
 
     elif kind == "quote":
         refer = payload.nested_node("refermsg")
-        result["quoted_sender"] = payload.nested_text(
-            refer, "displayname", "chatusr", "fromusr"
+        if refer is None and payload.app is None:
+            # 部分卡片把 XML 声明写在根节点内部，只恢复独立可解析的引用块。
+            block = _extract_block(payload.app_text, "refermsg")
+            if block:
+                try:
+                    refer = ET.fromstring(f"<refermsg>{block}</refermsg>")
+                except ET.ParseError:
+                    pass
+        for field in ("svrid", "chatusr", "fromusr", "displayname", "content", "type"):
+            result["quoted_" + field] = payload.nested_text(refer, field) if refer is not None else ""
+        result["quoted_type"] = _integer(result["quoted_type"])
+        result["quoted_sender"] = next(
+            (name for name in (result["quoted_displayname"], result["quoted_chatusr"], result["quoted_fromusr"])
+             if name and not name.casefold().endswith("@chatroom")), ""
         )
-        result["quoted_content"] = payload.nested_text(refer, "content")
-        result["quoted_type"] = _integer(payload.nested_text(refer, "type"))
 
     elif kind == "payment":
         result["description"] = _first(
@@ -336,13 +353,7 @@ def format_app_message(data: dict, include_url: bool = True) -> str:
     url = _clean(data.get("url")) if include_url else ""
 
     if kind == "quote":
-        quoted_sender = _clean(data.get("quoted_sender"))
-        quoted_content = _clean(data.get("quoted_content"))
-        base = title
-        if quoted_sender or quoted_content:
-            quote = f"{quoted_sender}: {quoted_content}".strip(": ")
-            base = f"{base} [↩ {quote}]".strip()
-        return base
+        return title or "[引用消息]"
 
     parts = []
     if title:

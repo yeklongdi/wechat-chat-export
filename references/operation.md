@@ -15,11 +15,18 @@
 & $taskPython -B $taskExporter --chat '12345@chatroom' --chat 'wxid_example' --minutes 60
 ```
 
-名称和 ID 均为示例。`--list-chats [关键字]` 只查询联系人及消息表元数据，不查询正文，不生成文件；省略关键字则列出可识别的本机会话。候选包含 `name`、`type`（`group`／`private`）和 `username`，后者可直接传给 `--chat`。
+名称和 ID 均为示例。`--list-chats [关键字]` 只查名称、ID、条数和时间等元数据，不查正文，不生成文件。省略关键字列出全部可识别会话。按最近消息时间倒序排列，同一时刻按名称、ID 排序。退群后可搜残留标题、`@chatroom` 或“群聊”。
+
+| 候选字段 | 核对方法 |
+|---|---|
+| `name`、`username`、`type` | 显示名、可传给 `--chat` 的 ID、群聊 `group` 或私聊 `private`。无原名群显示“群聊”，即使只有一个也须确认 ID。 |
+| `name_source` | 依次使用 `contact`、`stranger`、`session` 的名称。没有名称时标为 `fallback_id`，保留 ID。无名称本身不能证明已退群。 |
+| `message_count` | 各分片消息表总行数，含跨分片重复行。实际导出再按时段筛选并去重。 |
+| `last_message_time` | 各分片最近时间，统一为 UTC+08:00。已有消息但时间不可用时取会话库备用值，空表留空。 |
 
 `--chat` 优先精确匹配会话 ID，其次匹配完整群名、好友备注、昵称或微信号，名称匹配忽略大小写。名称重名或只有模糊匹配时返回 `status=needs_selection`、候选和退出码 2；选定准确 ID 后重试。联系人中存在但没有本机消息表的会话不作为可导出候选。无法映射的消息表数量会在列表结果的 `unmapped_table_count` 中报告；已知准确 ID 时仍可尝试显式指定。
 
-联系人名称优先备注、昵称、微信号，无法解析时用原 ID。群内发言人通过各分片自己的 `Name2Id` 映射到联系人名称，不跨分片套用数字 ID；暂不读取群内专属名片。未知发送方保留本地 ID，计入 `unresolved_sender_count`。
+联系人名称优先备注、昵称、微信号。可选 `session.db` 不可用时仍使用联系人、群列表和分片映射。已知名称但本机无聊天记录表与未找到会话会给出不同提示。群内发言人通过各分片自己的 `Name2Id` 映射到联系人名称，不跨分片套用数字 ID。未知发送方保留本地 ID，计入 `unresolved_sender_count`。
 
 可重复 `--chat` 选择多个会话，每个会话分别写出文件。省略会话参数仍默认文件传输助手，兼容旧调用。无需进行任何转发。
 
@@ -34,17 +41,68 @@
 
 先验证参数，再读取任何本地微信内容。`--end` 不能单独使用，也不能与 `--minutes` 混用。
 
+## 普通图片归档（试用）
+
+默认只保留 `[图片]`。未传 `--include-images` 时不打开图片资源库、不查图片解码参数、不创建图片目录。与 `--list-chats` 同用会在参数检查时退出，退出码为 2。
+
+```powershell
+& $taskPython -B $taskExporter --chat '12345@chatroom' --minutes 10 --include-images
+```
+
+仅处理已选会话和时间窗内的普通图片（`local_type=3`）。先用资源库和硬链接索引定位，也可按消息 XML 的 MD5 在会话附件目录查找。只读取账号目录内的本地文件，拒绝链接和越界路径。支持 JPEG、PNG、GIF、WEBP 的明文、旧 XOR、V1、V2 容器。V2 只使用本机 `kvcomm` 文件名中的账号编号与当前用户名离线计算并校验，不从微信进程提取图片密钥。未能校验时记录 `image_key_unavailable`。`wxgf_unsupported` 表示暂不支持该图片格式。
+
+先试高清图和原图，再试缩略图。首次成功时在本次私有目录内创建 `images/`。每份内容按 SHA-256 去重，文件名为递增序号、摘要前 12 位和扩展名。移动记录时一并移动图片目录。
+
+| TXT 标注示例 | JSON 的 `image_export` |
+|---|---|
+| `[图片(原图): images/0001_a1b2c3d4e5f6.jpg]` | `status=exported`，`variant=original` |
+| `[图片(缩略图): images/0002_f6e5d4c3b2a1.png]` | `status=exported`，`variant=thumbnail` |
+| `[图片(本地缺失)]` | `status=missing`，本机未定位到可用文件 |
+| `[图片(导出失败: decode_failed)]` | `status=failed`，原因见 `reason` |
+
+成功项还记录 `relative_path`、`bytes`、`sha256`、`deduplicated`，对应消息的 `media_exported=true`。缺索引、缺文件、缺图片密钥或解码失败均保留文字。合并转发内嵌图片只统计，不提取。语音、视频、表情和文件本体不导出。
+
 ## 账号与版本
 
-默认从微信本地配置定位 `xwechat_files`。若没有自动定位成功，可传入：
+默认读取 `%APPDATA%\Tencent\xwechat\config\*.ini`。配置为 `MyDocument:` 时使用 Windows 实际“文档”位置，包括已迁移的目录。自定义根目录与“文档”目录下的 `xwechat_files\*\db_storage` 合并去重。这里的查找位置与默认导出路径相互独立。若自动查找失败，可明确传入目标账号的目录。
 
 ```text
 --db-dir D:\WeChatData\xwechat_files\已选择的账号目录\db_storage
 ```
 
-这是目录结构示意，实际路径以用户设备为准。存在多个账号目录时不要静默选择第一个；根据用户给出的账号确认路径，再传 `--db-dir`。
+上述路径仅为示意。多账号时会在读取消息前停止，stderr 返回 `status=needs_account_selection`、`stage=account_select` 和退出码 2。`candidates` 包含 `account_dir`、`db_dir`、`last_active`。按数据库或 WAL 最新修改时间倒序排列，时间以 UTC+08:00 的 ISO 格式显示，无记录时为空。最近活跃不能证明当前登录身份。只向用户展示必要标识和时间，确认后将所选 `db_dir` 原样作为 `--db-dir` 参数并保留原会话、时间和输出位置。不要公开包含账号及路径的选择响应。
 
 实时读取需要正在运行且已登录的 `Weixin.exe`。读取模块先尝试 Windows 4.1+ 的运行时对象扫描，再尝试旧版的只读扫描。主程序不调用 `capture-experimental`，也不调用第三方工具的默认文件写出流程。
+
+### Windows 微信版本兼容性矩阵
+
+| Windows 微信 | 会话查找 | 指定时间导出 | 条数核对 | 说明 |
+|---|---|---|---|---|
+| `4.1.6.46` | 通过（历史） | 通过（历史） | 通过（历史） | v1 参照基线，本轮未复测 |
+| `4.2.1.11` | 通过 | 通过 | 通过 | 2026-12-13 实测通过（MyDocument: 配置解析、5 个数据库只读 HMAC-SHA512 校验、--list-chats 元数据检索、纯文本与 --include-images 离线 V2 图片导出及引用 svrid 溯源、脱敏验证报告回读均通过） |
+| `4.2.0.13` | 未测 | 未测 | 未测 | 无实测结论 |
+| 其他 4.x | 未测 | 未测 | 未测 | 不承诺兼容 |
+
+版本号只从安装注册表或标准安装位置的程序版本信息读取，检测不到时为 `null`。合成测试不作为真机通过依据。
+
+## 引用格式与核验
+
+普通引用与合并转发中的引用共用两行排版。第一行是回复，下一行以两个空格缩进，原文续行以四个空格缩进。
+
+```text
+[2026-10-22T16:15:00+08:00] [小红] [引用消息]
+同意！
+  引用 小林 (wxid_a)：明早九点开会。
+    请带上文档。
+```
+
+JSON 的 `sender`、`sender_username` 和 `display_sender` 分别保留原显示名、账号和 TXT 标签。同一会话出现多个同名账号时，标签附账号。普通引用的 `content` 只含本次回复，另保留 `app_message`。引用存在 `reference` 中，包含上述三个身份字段、`svrid`、`type`、`content` 与 `source_status`。
+
+1. 优先用同会话原消息 ID 核对（`resolved_by_svrid`）。时间窗外只反查本次引用涉及的 ID、消息类型与发送方映射，不取原消息正文。
+2. 其次用个人账号（`resolved_by_username`）。群 ID 不能作为个人。只有显示名时保留原名（`displayname_only`），重名时标为 `ambiguous_displayname`。
+3. 来源缺失标为“引用来源未知”（`unknown`），不归给当前发言人。转发引用缺少显示名时同样处理。缺失正文用 `[原消息内容缺失]`，媒体显示类型，嵌套引用只显示内层回复。媒体和嵌套卡片的 `app_message.quoted_content` 保存可读摘要，避免写入原始传输 XML。
+
+`metadata` 与 `验证报告.json` 的 `unresolved_reference_count` 合计普通消息和转发明细中的 `unknown` 与 `ambiguous_displayname`。回读按顺序检查每条正文、对应引用来源与完整引用内容。
 
 ## 成功与受限结果
 
@@ -54,20 +112,36 @@
 
 合并转发必须包含可解析的 `recorditem`，声明条数与实际条数必须相同。TXT 应包含每一条正文及引用，JSON 需能重新读取并得到相同数量。
 
-`status=complete` 表示上述范围内的处理和最终文件检查完成。空结果表示本机在该窗口内没有匹配消息，不代表其他设备没有记录。只有卡片预览、缺少转发明细或解析失败时不能声称完整展开。
+命令 `status=complete` 与 `验证报告.json` 的 `status=passed` 表示回读通过。归档的图片须在 `images/` 内，文件非空、字节数和 SHA-256 相符，并在 TXT 对应消息处有一致的标注。逐会话查看 `completeness` 判断范围内的完成度。
 
-## 常见失败
-
-| 现象 | 处理 |
+| 值 | 含义 |
 |---|---|
-| 找不到微信数据目录 | 核对数据存放位置，使用明确的 `--db-dir` |
-| 检测到多个账号 | 让用户选择目标账号，不导出其他账号 |
-| 名称重名或仅有模糊匹配 | 从候选中选定目标，再用准确会话 ID 导出 |
-| 没有找到指定群名／好友 | 先搜索会话列表；检查记录是否已同步至电脑、名称是否变化 |
-| 没有可验证材料 | 核对登录状态、账号路径、权限与客户端版本 |
-| 页认证或 SQLite 检查失败 | 保留失败说明，先核对格式及版本适配 |
-| 主库与 WAL 持续变化 | 微信空闲时重试一次，仍不稳定则报告受限 |
-| 转发条数不一致或缺少明细 | 明确指出该条记录未完整解析，不能只交付预览摘要 |
-| 目录权限设置失败 | 在写入聊天文件前停止，使用用户可写的位置 |
+| `empty` | 时间窗内没有消息。其他设备可能仍有记录。 |
+| `partial` | 有消息，但存在未确认发送方或引用，或请求的图片缺失、失败。 |
+| `complete` | 有消息且以上四项均为零。仅取得缩略图、未要求归档图片、跳过转发内嵌图片和其他媒体均不单独降级。 |
 
-真实数据库、密钥和正文不用于测试或公开问题复现。提交问题时提供版本、状态和错误类别即可。
+报告只含状态、微信版本、时区、起止时间（含起点、不含终点）、消息及展开条数、展开类型分布、未确认发送方与引用数、媒体统计、TXT 和 JSON 的字节数与 SHA-256。不写正文、会话名、姓名、账号或绝对路径。命令返回 JSON 为便于交付另含会话及文件路径，不宜直接用于反馈。多会话时 `exports` 内分列结果，顶层按总消息和缺失数判定完成度。
+
+- `media_files_exported` 表示是否实际写出过图片。`media_summary.images_requested` 是开关状态，`images_total` 是普通图片消息数，关闭归档时也统计。
+- `images_original_exported`、`images_thumbnail_exported`、`images_missing`、`images_failed` 按消息计数。前两项之和减去 `images_deduplicated` 是本次实际保存的图片文件数。
+- `forwarded_images_skipped` 统计转发明细里的图片。`other_media_not_exported` 统计普通消息和转发明细中未导出的语音、视频、表情及文件。
+
+## 阶段诊断
+
+未安装或客户端拒绝执行时先看 [README 分流表](../README.md#卡在哪一步)。退出码 2 时检查账号、会话选择或图片参数冲突，退出码 1 表示其他失败。失败时 stderr 输出单条 JSON，包含 `status=failed`、`stage`、`error_code`、`reason`、`hint` 和 `wechat_version`。
+
+| stage | error_code | 处理方式 |
+|---|---|---|
+| `arg_validate` | `invalid_arguments` | 核对会话、时间互斥参数和输出路径。 |
+| `env_check` | `unsupported_platform`、`sqlite_deserialize_missing`、`reader_unavailable` | 检查 Windows、Python 和 Skill 目录，重新初始化。 |
+| `db_locate` | `db_dir_not_found`、`db_dir_unavailable`、`invalid_db_dir`、`message_db_not_found` | 检查数据位置、访问权限和消息分片，必要时明确指定账号目录。 |
+| `account_select` | `multiple_accounts` | 等待确认账号，再传 `--db-dir`。 |
+| `key_scan` | `no_verified_db_key` | 核对登录账号、微信版本和运行权限。只读检查仍失败时停止。 |
+| `db_decrypt` | `snapshot_failed`、`page_auth_failed`、`sqlite_check_failed` | 快照不稳定可在微信空闲时重试一次。认证或结构检查失败时停止并反馈版本。 |
+| `catalog_build` | `catalog_failed` | 核对联系人库、分片格式和版本。 |
+| `chat_select` | `chat_selection_required` | 用 `--list-chats` 查找，确认准确会话 ID 后再传 `--chat`。 |
+| `message_query` | `message_query_failed`、`export_failed` | 核对消息格式、转发明细和条数。`export_failed` 是未分类异常的兜底码。 |
+| `output_write` | `output_permission_failed`、`write_failed` | 检查输出路径、访问控制和磁盘空间。权限设置失败时不得写入聊天文件。 |
+| `output_validate` | `validation_failed` | 回读或报告生成失败，不交付为已验证结果。 |
+
+反馈请提供 Windows 版本、微信完整版本、Skill 版本或下载日期、AI 客户端及版本、停止步骤、预期与实际结果，以及脱敏后的阶段码和提示。请勿提供账号、姓名、完整路径、候选清单、聊天正文、数据库、密钥或未脱敏截图。

@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 import csv
+import ctypes
 from datetime import datetime, timedelta, timezone
 import gc
 import hashlib
 import hmac
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -20,9 +22,10 @@ import sys
 import uuid
 import xml.etree.ElementTree as ET
 
+import image_export
 from chat_catalog import (
-    ChatSelectionError, build_catalog, display_name, message_table, message_tables,
-    public_chat, read_contacts, resolve_chats, search_chats, shard_usernames,
+    ChatSelectionError, accumulate_stats, build_catalog, display_name, message_table, message_tables,
+    public_chat, read_contacts, read_session_metadata, resolve_chats, search_chats, shard_usernames,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +41,102 @@ PAGE = 4096
 RESERVE = 80
 TARGET = "filehelper"
 TARGET_TABLE = message_table(TARGET)
+
+
+class ExportError(RuntimeError):
+    """只向 CLI 传递可公开的诊断，底层异常保留在异常链中。"""
+
+    def __init__(self, stage: str, error_code: str, reason: str, hint: str):
+        super().__init__(reason)
+        self.stage = stage
+        self.error_code = error_code
+        self.reason = reason
+        self.hint = hint
+
+
+class AccountSelectionError(ExportError):
+    def __init__(self, candidates: list[dict]):
+        super().__init__("account_select", "multiple_accounts", "检测到多个账号目录",
+                         "请确认目标账号，再将对应的 db_storage 路径传给 --db-dir")
+        self.candidates = candidates
+
+
+@contextmanager
+def export_stage(stage: str, code: str, reason: str, hint: str):
+    try:
+        yield
+    except (ExportError, ChatSelectionError):
+        raise
+    except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError, subprocess.SubprocessError,
+            OverflowError, LookupError, ImportError) as exc:
+        raise ExportError(stage, code, reason, hint) from exc
+
+
+def _file_version(path: Path) -> str | None:
+    api = ctypes.windll.version
+    size = api.GetFileVersionInfoSizeW(str(path), None)
+    if not size:
+        return None
+    buf = ctypes.create_string_buffer(size)
+    if not api.GetFileVersionInfoW(str(path), 0, size, buf):
+        return None
+    info = ctypes.POINTER(ctypes.c_uint32)()
+    length = ctypes.c_uint()
+    if not api.VerQueryValueW(buf, "\\", ctypes.byref(info), ctypes.byref(length)):
+        return None
+    # VS_FIXEDFILEINFO 的前四项为签名、结构版本、文件版本高低 DWORD。
+    if info and length.value >= 16 and info[0] == 0xFEEF04BD:
+        return f"{info[2] >> 16}.{info[2] & 65535}.{info[3] >> 16}.{info[3] & 65535}"
+    return None
+
+
+def detect_wechat_version() -> str | None:
+    """仅查安装元数据。探测失败不得覆盖导出诊断。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        for prefix in (r"SOFTWARE\WOW6432Node", "SOFTWARE"):
+            key = prefix + r"\Microsoft\Windows\CurrentVersion\Uninstall\Weixin"
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as handle:
+                    version = str(winreg.QueryValueEx(handle, "DisplayVersion")[0]).strip()
+                    if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,3}", version):
+                        return version
+            except OSError:
+                continue
+        for root in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            if os.environ.get(root):
+                path = Path(os.environ[root]) / "Tencent" / "Weixin" / "Weixin.exe"
+                if path.is_file() and (version := _file_version(path)):
+                    return version
+    except Exception:
+        return None
+    return None
+
+
+def list_account_candidates(tool) -> list[dict]:
+    if hasattr(tool, "find_db_dir_candidates"):
+        entries = tool.find_db_dir_candidates()
+    else:
+        # 兼容仅提供旧版单路径接口的读取模块。
+        path = tool.auto_detect_db_dir()
+        entries = [{"db_dir": path, "account_dir": Path(path).parent.name, "last_active_ts": 0.0}] if path else []
+    by_path = {Path(item["db_dir"]).resolve(): item for item in entries}
+    if len(by_path) == 1:
+        first = next(iter(by_path))
+        siblings = [path for path in first.parent.parent.glob("*/db_storage") if path.is_dir()]
+        if len(siblings) > 1:
+            from wcdb_key_tool_windows import db_dir_candidate
+            for path in siblings:
+                by_path[path.resolve()] = db_dir_candidate(path)
+    candidates = []
+    for path, entry in sorted(by_path.items(), key=lambda pair: -pair[1]["last_active_ts"]):
+        ts = entry["last_active_ts"]
+        candidates.append({"account_dir": entry["account_dir"], "db_dir": str(path),
+                           "last_active": datetime.fromtimestamp(ts, SHANGHAI).isoformat() if ts else ""})
+    return candidates
 
 
 def decrypt_snapshot(data: bytes, enc_key: bytes) -> bytes:
@@ -107,6 +206,95 @@ def selected_rows(con: sqlite3.Connection, since: int, until: int, username: str
     return rows
 
 
+UNKNOWN_REFERENCE = "引用来源未知"
+MISSING_CONTENT = "[原消息内容缺失]"
+
+
+def reference_content(kind: str, content: str, description: str = "") -> str:
+    if kind in {"3", "34", "43", "47"}:
+        return f"[{message.MSG_TYPES[kind]}]"
+    if not content.strip():
+        return description or MISSING_CONTENT
+    if kind == "49":
+        card = appmsg.parse_app_message(content, kind)
+        return (card["title"] if card["kind"] == "quote" else card["summary"]) or MISSING_CONTENT
+    if kind in {"", "0", "1", "10000", "10002"}:
+        return content
+    return description or f"[{message.MSG_TYPES.get(kind, '引用消息')}]"
+
+
+def personal_username(value: str | None) -> str:
+    name = (value or "").strip()
+    return "" if name.casefold().endswith("@chatroom") else name
+
+
+def resolve_quote_reference(card: dict, own_username: str, contacts: dict,
+                            originals: dict[str, dict] | None = None) -> dict:
+    svrid = card.get("quoted_svrid", "")
+    original = (originals or {}).get(svrid, {})
+    username = personal_username(original.get("sender_username"))
+    if username:
+        status = "resolved_by_svrid"
+    else:
+        username = personal_username(card.get("quoted_chatusr")) or personal_username(card.get("quoted_fromusr"))
+        status = "resolved_by_username"
+    if username:
+        sender = "我" if username == own_username else display_name(username, contacts)
+    else:
+        sender = personal_username(card.get("quoted_displayname"))
+        status = "displayname_only" if sender else "unknown"
+        sender = sender or UNKNOWN_REFERENCE
+    kind = str(card.get("quoted_type", 0))
+    return {"sender": sender, "sender_username": username, "display_sender": sender,
+            "source_status": status, "svrid": svrid, "type": kind,
+            "content": reference_content(kind, card.get("quoted_content", ""))}
+
+
+def _attach_reference(item: dict, own_username: str, contacts: dict, originals: dict | None = None) -> None:
+    card = item["app_message"]
+    ref = resolve_quote_reference(card, own_username, contacts, originals)
+    item["reference"] = ref
+    # 原始媒体和嵌套卡片 XML 可能含传输材料，只保留可读内容。
+    if ref["type"] not in {"0", "1", "10000", "10002"}:
+        card["quoted_content"] = ref["content"]
+
+
+def _entries(messages: list[dict]):
+    for item in messages:
+        yield item
+        yield from item.get("forwarded_messages", [])
+
+
+def disambiguate_senders(messages: list[dict]) -> None:
+    names = defaultdict(set)
+    for entry in _entries(messages):
+        for person in (entry, entry.get("reference", {})):
+            name, username = person.get("sender"), person.get("sender_username")
+            if username and name and name not in {"我", "系统", UNKNOWN_REFERENCE}:
+                names[name].add(username)
+    duplicates = {name for name, users in names.items() if len(users) > 1}
+    for entry in _entries(messages):
+        for person in (entry, entry.get("reference", {})):
+            if not person:
+                continue
+            name, username = person["sender"], person.get("sender_username")
+            person["display_sender"] = name
+            if name in duplicates:
+                if username:
+                    person["display_sender"] = f"{name} ({username})"
+                elif person.get("source_status") == "displayname_only":
+                    person["source_status"] = "ambiguous_displayname"
+
+
+def _is_unresolved_sender(item: dict) -> bool:
+    return item.get("sender") != "系统" and "sender_username" in item and not item["sender_username"]
+
+
+def unresolved_reference_count(messages: list[dict]) -> int:
+    return sum(entry.get("reference", {}).get("source_status") in {"unknown", "ambiguous_displayname"}
+               for entry in _entries(messages))
+
+
 def parse_forwarded_records(payload: str) -> list[dict]:
     """展开合并转发；仅输出正文、来源时间和附件描述等阅读所需字段。"""
     def clean(value):
@@ -166,14 +354,16 @@ def parse_forwarded_records(payload: str) -> list[dict]:
                 item["file_size_bytes"] = int(size)
         reference = node.find("refermsgitem")
         if reference is not None:
-            ref_type = reference.findtext("type", "")
+            ref_type = reference.findtext("type", "").strip()
             ref_content = reference.findtext("content", "")
             ref_display = reference.findtext("referdesc", "")
-            if ref_type == "49":
-                ref_content = appmsg.parse_app_message(ref_content, ref_type)["summary"]
-            elif ref_type not in {"1", "10000", "10002"}:
-                ref_content = ref_display or f"[{message.MSG_TYPES.get(ref_type, '引用消息')}]"
-            item["reference"] = {"sender": reference.findtext("displayname", ""), "type": ref_type, "content": ref_content, "description": ref_display}
+            name = personal_username(reference.findtext("displayname", ""))
+            item["reference"] = {
+                "sender": name or UNKNOWN_REFERENCE, "display_sender": name or UNKNOWN_REFERENCE,
+                "sender_username": "", "source_status": "displayname_only" if name else "unknown",
+                "svrid": reference.findtext("svrid", ""), "type": ref_type,
+                "content": reference_content(ref_type, ref_content, ref_display), "description": ref_display,
+            }
         result.append(item)
     return result
 
@@ -192,7 +382,8 @@ def expand_forwarded_message(item: dict) -> dict:
     return item
 
 
-def format_message(row: dict, own_username: str, source: str, contacts: dict | None = None) -> dict:
+def format_message(row: dict, own_username: str, source: str, contacts: dict | None = None,
+                   *, defer_quotes: bool = False, include_images: bool = False) -> dict:
     kind = message.normalize_type(str(row["local_type"]))
     decoded = message.decode_message_content(row.get("message_content"))
     sender = row.get("sender_username") or ""
@@ -216,10 +407,16 @@ def format_message(row: dict, own_username: str, source: str, contacts: dict | N
         item["source_content"] = decoded
         item["type"] = card["label"]
         item["content"] = card["summary"] or f"[{card['label']}]"
+        if card["kind"] == "quote":
+            item["content"] = card["title"] or "[引用消息]"
+            if not defer_quotes:
+                _attach_reference(item, own_username, contacts or {})
     elif kind in {"3", "34", "43", "47"}:
         item["source_xml_sha256"] = hashlib.sha256(decoded.encode("utf-8")).hexdigest()
         item["content"] = f"[{item['type']}]"
         item["media_exported"] = False
+        if include_images and kind == "3":
+            item["_image_md5"] = image_export.xml_resource_id(decoded)
     elif kind in {"10000", "10002"}:
         system = message.parse_system_message(decoded, default_event="recall" if kind == "10002" else "")
         item["source_xml_sha256"] = hashlib.sha256(decoded.encode("utf-8")).hexdigest()
@@ -233,6 +430,7 @@ def format_message(row: dict, own_username: str, source: str, contacts: dict | N
         item["source_xml_sha256"] = hashlib.sha256(raw_source.encode("utf-8")).hexdigest()
     if "app_message" in item:
         item["app_message"].pop("thumb_url", None)
+    item["display_sender"] = item["sender"]
     return item
 
 
@@ -243,7 +441,8 @@ def private_output_folder(folder: Path) -> None:
         identity = subprocess.run(
             ["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, check=True,
         ).stdout.decode("utf-8", errors="replace")
-        sid = list(csv.reader(identity.splitlines()))[0][-1].strip()
+        fields = next(csv.reader(identity.splitlines()), [])
+        sid = fields[-1].strip() if fields else ""
         if not re.fullmatch(r"S-1-[0-9-]+", sid):
             raise RuntimeError("无法取得当前用户的 Windows SID；尚未写入聊天文件")
         permissions = subprocess.run(
@@ -254,10 +453,55 @@ def private_output_folder(folder: Path) -> None:
             raise RuntimeError("无法限定导出目录访问权限；尚未写入聊天文件")
 
 
-def write_exports(folder: Path, metadata: dict, messages: list[dict]) -> tuple[Path, Path]:
-    private_output_folder(folder)
+def _reference_text(reference: dict) -> str:
+    sender = reference.get("display_sender") or reference["sender"]
+    content = reference["content"].replace("\r\n", "\n").replace("\r", "\n")
+    return f"  引用 {sender}：" + content.replace("\n", "\n    ")
+
+
+def _entry_text(entry: dict) -> str:
+    sender = entry.get("display_sender") or entry["sender"]
+    header = f"[{entry['time']}] [{sender}] [{entry['type']}]"
+    content = entry["content"].replace("\r\n", "\n").replace("\r", "\n")
+    body = f"{header}\n{content}"
+    if entry.get("reference"):
+        body += "\n" + _reference_text(entry["reference"])
+    return body
+
+
+def media_summary(messages, requested):
+    images = [m.get("image_export", {}) for m in messages if image_export.is_image_message(m)]
+    return {
+        "images_requested": requested, "images_total": len(images),
+        "images_original_exported": sum(i.get("variant") == "original" for i in images),
+        "images_thumbnail_exported": sum(i.get("variant") == "thumbnail" for i in images),
+        "images_missing": sum(i.get("status") == "missing" for i in images),
+        "images_failed": sum(i.get("status") == "failed" for i in images),
+        "images_deduplicated": sum(i.get("deduplicated") is True for i in images),
+        "forwarded_images_skipped": sum(e["type"] == "图片" for m in messages for e in m.get("forwarded_messages", [])),
+        "other_media_not_exported": sum(e.get("type") in {"语音", "视频", "文件", "表情", "表情分享"}
+                                        for e in _entries(messages)),
+    }
+
+
+def completeness(count, references, senders, media):
+    if not count:
+        return "empty"
+    if references or senders or media["images_missing"] or media["images_failed"]:
+        return "partial"
+    return "complete"
+
+
+def write_exports(folder: Path, metadata: dict, messages: list[dict], *, image_account=None) -> tuple[Path, Path]:
+    with export_stage("output_write", "output_permission_failed", "无法创建私有导出目录",
+                      "检查目标目录写入权限及 Windows 访问控制设置"):
+        private_output_folder(folder)
+    if image_account is not None:
+        image_export.archive_images(image_account, metadata["chat_username"], messages, folder, private_output_folder)
     json_path = folder / "聊天记录.json"
     txt_path = folder / "聊天记录.txt"
+    metadata = {**metadata, "unresolved_reference_count": unresolved_reference_count(messages),
+                "media_summary": media_summary(messages, image_account is not None)}
     json_path.write_text(json.dumps({"metadata": metadata, "messages": messages}, ensure_ascii=False, indent=2), encoding="utf-8")
     lines = [
         f"会话：{metadata.get('chat', '文件传输助手')}",
@@ -274,21 +518,19 @@ def write_exports(folder: Path, metadata: dict, messages: list[dict]) -> tuple[P
                 f"转发记录 {bundle}：{item['time']}，原始消息 {item['forwarded_message_count']} 条",
                 "",
             ])
-            for entry in item["forwarded_messages"]:
-                lines.append(f"[{entry['time']}] [{entry['sender']}] [{entry['type']}]")
-                lines.append(entry["content"])
-                reference = entry.get("reference")
-                if reference:
-                    lines.append(f"  引用 {reference['sender']}：{reference['content']}")
-                lines.append("")
-            continue
-        lines.append(f"[{item['time']}] [{item['sender']}] [{item['type']}]")
-        lines.append(item["content"])
-        lines.append("")
+        for entry in item.get("forwarded_messages", [item]):
+            lines.extend([_entry_text(entry), ""])
     if not messages:
         lines.append("本机数据库中未找到此时间范围的所选会话消息。")
     txt_path.write_text("\n".join(lines), encoding="utf-8")
     return txt_path, json_path
+
+
+def _report_time(value):
+    try:
+        return datetime.fromisoformat(value).astimezone(SHANGHAI).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        return ""
 
 
 def validate_exports(txt_path: Path, json_path: Path) -> dict:
@@ -296,10 +538,18 @@ def validate_exports(txt_path: Path, json_path: Path) -> dict:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     text = txt_path.read_text(encoding="utf-8")
     messages = data["messages"]
+    metadata = data["metadata"]
+    requested = metadata.get("media_summary", {}).get("images_requested") is True
+    verified = {}
     if len(messages) != data["metadata"]["message_count"]:
         raise ValueError("最终文件的消息数与元数据不一致")
     expanded = []
+    cursor = 0
     for item in messages:
+        if requested and image_export.is_image_message(item):
+            image_export.validate_image(txt_path.parent, item, verified)
+        elif "image_export" in item:
+            raise ValueError("发现范围外的图片记录")
         if "forwarded_messages" in item:
             records = item["forwarded_messages"]
             if len(records) != item["forwarded_message_count"]:
@@ -309,20 +559,53 @@ def validate_exports(txt_path: Path, json_path: Path) -> dict:
         else:
             selected = [item]
         for entry in selected:
-            if entry["content"] not in text:
-                raise ValueError("TXT 缺少某条完整正文")
-            if entry.get("reference", {}).get("content", "") not in text:
-                raise ValueError("TXT 缺少某条引用正文")
+            ref = entry.get("reference")
+            if entry.get("app_message", {}).get("kind") == "quote" and not ref:
+                raise ValueError("JSON 缺少引用信息")
+            if ref is not None and (not ref.get("sender") or not ref.get("content")):
+                raise ValueError("JSON 缺少引用来源或正文")
+            if ref and "display_sender" in ref:
+                expected = ref["sender"]
+                if ref["display_sender"] != expected and (
+                    not ref.get("sender_username") or ref["display_sender"] != f"{expected} ({ref['sender_username']})"
+                ):
+                    raise ValueError("JSON 引用来源与显示名不一致")
+            # 顺序匹配整条消息，避免同一段文字出现在别处时掩盖缺失或错配。
+            block = _entry_text(entry) + "\n"
+            start = text.find(block, cursor)
+            if start < 0:
+                raise ValueError("TXT 缺少某条完整正文、引用来源或引用正文")
+            cursor = start + len(block)
     if len(expanded) != data["metadata"].get("forwarded_message_count", len(expanded)):
         raise ValueError("展开总条数与元数据不一致")
+    unresolved = unresolved_reference_count(messages)
+    if unresolved != data["metadata"].get("unresolved_reference_count", unresolved):
+        raise ValueError("未确认引用数与元数据不一致")
+    media = media_summary(messages, requested)
+    if media != metadata.get("media_summary", media):
+        raise ValueError("媒体统计与元数据不一致")
+    senders = sum(_is_unresolved_sender(item) for item in messages)
+    if senders != metadata.get("unresolved_sender_count", senders):
+        raise ValueError("未确认发送方数与元数据不一致")
+    # 仅允许固定标签和规范化标量，避免将聊天字段或原始路径抄入反馈报告。
+    labels = {"文字", "图片", "语音", "视频", "链接", "位置", "文件", "其他"}
+    counts = Counter(entry["type"] if entry["type"] in labels else "其他" for entry in expanded)
+    version = metadata.get("wechat_version")
     report = {
         "status": "passed", "message_count": len(messages),
+        "completeness": completeness(len(messages), unresolved, senders, media),
+        "wechat_version": version if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,3}", str(version)) else None,
+        "timezone": "Asia/Shanghai",
+        "range_start_inclusive": _report_time(metadata["range_start_inclusive"]),
+        "range_end_exclusive": _report_time(metadata["range_end_exclusive"]),
+        "unresolved_sender_count": senders,
+        "unresolved_reference_count": unresolved,
         "forwarded_message_count": len(expanded),
-        "forwarded_type_counts": dict(Counter(entry["type"] for entry in expanded)),
+        "forwarded_type_counts": dict(counts),
         "text_sha256": hashlib.sha256(txt_path.read_bytes()).hexdigest(),
         "json_sha256": hashlib.sha256(json_path.read_bytes()).hexdigest(),
         "text_bytes": txt_path.stat().st_size, "json_bytes": json_path.stat().st_size,
-        "media_files_exported": False,
+        "media_files_exported": bool(verified), "media_summary": media,
     }
     (txt_path.parent / "验证报告.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
@@ -341,23 +624,32 @@ class LocalAccount:
 
     def __init__(self, db_dir: Path | None):
         if sys.platform != "win32":
-            raise RuntimeError("当前实时导出仅支持 Windows 微信 4.x")
+            raise ExportError("env_check", "unsupported_platform", "当前实时导出仅支持 Windows 微信 4.x",
+                              "请在保存记录的 Windows 电脑上使用")
         if not hasattr(sqlite3.Connection, "deserialize"):
-            raise RuntimeError("需要带有 sqlite3.deserialize 的 Python 3.11 或更新版本")
-        self.key_tool = load_key_tool()
-        detected = str(db_dir) if db_dir is not None else self.key_tool.auto_detect_db_dir()
-        if not detected:
-            raise RuntimeError("未能定位本机微信数据目录")
-        self.root = Path(detected).resolve()
-        if not self.root.is_dir() or self.root.name != "db_storage":
-            raise RuntimeError("--db-dir 必须指向已有账号目录内的 db_storage")
-        if db_dir is None and len(list(self.root.parent.parent.glob("*/db_storage"))) != 1:
-            raise RuntimeError("检测到多个账号目录，请用 --db-dir 明确当前账号")
-        self.files = sorted(path for path in (self.root / "message").glob("message_*.db")
-                            if re.fullmatch(r"message_\d+\.db", path.name))
+            raise ExportError("env_check", "sqlite_deserialize_missing", "当前 Python 缺少 sqlite3.deserialize",
+                              "请使用支持该接口的 Python 3.11 或更新版本重新初始化环境")
+        with export_stage("env_check", "reader_unavailable", "读取模块加载失败", "检查 Skill 是否完整并重新初始化"):
+            self.key_tool = load_key_tool()
+        hint = "核对本机数据位置，并用 --db-dir 指定对应账号的 db_storage 目录"
+        with export_stage("db_locate", "db_dir_unavailable", "无法访问微信数据目录", hint):
+            if db_dir is None:
+                candidates = list_account_candidates(self.key_tool)
+                if not candidates:
+                    raise ExportError("db_locate", "db_dir_not_found", "未能定位本机微信数据目录", hint)
+                if len(candidates) > 1:
+                    raise AccountSelectionError(candidates)
+                db_dir = candidates[0]["db_dir"]
+            self.root = Path(db_dir).resolve()
+            if not self.root.is_dir() or self.root.name != "db_storage":
+                raise ExportError("db_locate", "invalid_db_dir", "--db-dir 必须指向已有账号目录内的 db_storage", hint)
+            self.files = sorted(path for path in (self.root / "message").glob("message_*.db")
+                                if re.fullmatch(r"message_\d+\.db", path.name) and path.is_file())
         if not self.files:
-            raise RuntimeError("未找到本机消息数据库")
+            raise ExportError("db_locate", "message_db_not_found", "未找到本机消息数据库", hint)
         self.contact_file = self.root / "contact" / "contact.db"
+        self.session_file = self.root / "session" / "session.db"
+        self.include_images = False
         self.keys = {}
         # 只去除客户端添加的设备后缀，不误删账号中的下划线。
         self.own_username = re.sub(r"_[0-9a-fA-F]{4,}$", "", self.root.parent.name)
@@ -365,13 +657,25 @@ class LocalAccount:
     def scoped_files(self, _directory):
         entries, salts = [], {}
         paths = self.files + ([self.contact_file] if self.contact_file.is_file() else [])
+        optional = [self.session_file]
+        if self.include_images:
+            optional.extend(self.root / name for name in image_export.INDEX_FILES)
+        paths.extend(path for path in optional if image_export.safe_path(self.root, path))
         for path in paths:
-            if path.stat().st_size < PAGE:
-                continue
-            with path.open("rb") as handle:
-                page = handle.read(PAGE)
+            try:
+                if path in optional and not path.is_file():
+                    continue
+                size = path.stat().st_size
+                if size < PAGE:
+                    continue
+                with path.open("rb") as handle:
+                    page = handle.read(PAGE)
+            except OSError:
+                if path in optional:
+                    continue
+                raise
             rel, salt = str(path.relative_to(self.root)), page[:16].hex()
-            entries.append((rel, str(path), path.stat().st_size, salt, page))
+            entries.append((rel, str(path), size, salt, page))
             salts.setdefault(salt, []).append(rel)
         return entries, salts
 
@@ -379,8 +683,11 @@ class LocalAccount:
         self.key_tool.collect_db_files = self.scoped_files
         self.key_tool._save_results = lambda *args: None
         self.key_tool._print = lambda *args, **kwargs: None
-        print("正在只读检查当前微信进程中的数据库材料……", file=sys.stderr, flush=True)
-        self.keys = self.key_tool._scan_memory_raw_key(str(self.root), "")
+        with export_stage("key_scan", "no_verified_db_key", "未从当前微信进程获得可校验的数据库材料",
+                          "确认电脑微信已登录目标账号，核对版本及当前终端与微信的运行权限"):
+            self.keys = self.key_tool._scan_memory_raw_key(str(self.root), "")
+            if not self.keys:
+                raise RuntimeError("无可验证材料")
         return self
 
     def __exit__(self, *_exc):
@@ -388,24 +695,31 @@ class LocalAccount:
 
     @contextmanager
     def database(self, path: Path):
-        data = read_snapshot(str(path))
-        if len(data) < PAGE:
-            raise RuntimeError(f"{path.name} 不包含完整数据库页")
+        with export_stage("db_decrypt", "snapshot_failed", "数据库快照读取失败", "微信空闲时重试，仍失败请反馈版本"):
+            data = read_snapshot(str(path))
+            if len(data) < PAGE:
+                raise RuntimeError("不包含完整数据库页")
         enc_key = self.keys.get(data[:16].hex())
         if not enc_key:
-            raise RuntimeError(f"{path.name} 缺少已验证密钥，暂不能确认导出完整")
-        plain = decrypt_snapshot(data, bytes.fromhex(enc_key))
-        con = sqlite3.connect(":memory:")
-        con.row_factory = sqlite3.Row
+            raise ExportError("key_scan", "no_verified_db_key", f"{path.name} 缺少已验证密钥，暂不能确认导出完整",
+                              "核对登录账号、数据位置与微信版本")
+        with export_stage("db_decrypt", "page_auth_failed", "数据库页认证或解密失败", "核对账号和微信版本"):
+            plain = decrypt_snapshot(data, bytes.fromhex(enc_key))
+        con = None
         try:
-            con.deserialize(plain)
-            del data, plain
-            con.execute("PRAGMA query_only=ON")
-            if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise RuntimeError(f"{path.name} 的 SQLite 结构检查未通过")
+            with export_stage("db_decrypt", "sqlite_check_failed", "SQLite 结构检查未通过", "停止导出并反馈微信完整版本"):
+                con = sqlite3.connect(":memory:")
+                con.row_factory = sqlite3.Row
+                con.deserialize(plain)
+                del data, plain
+                con.execute("PRAGMA query_only=ON")
+                check = con.execute("PRAGMA quick_check").fetchone()
+                if not check or check[0] != "ok":
+                    raise RuntimeError("quick_check 失败")
             yield con
         finally:
-            con.close()
+            if con is not None:
+                con.close()
             gc.collect()
 
     def catalog(self, selectors: list[str]) -> tuple[dict, list[dict], int]:
@@ -413,14 +727,33 @@ class LocalAccount:
         if self.contact_file.is_file():
             with self.database(self.contact_file) as con:
                 contacts = read_contacts(con)
-        tables, usernames = set(), set(selectors)
+        sessions = {}
+        if image_export.safe_path(self.root, self.session_file):
+            try:
+                with self.database(self.session_file) as con:
+                    sessions = read_session_metadata(con)
+            except (ExportError, sqlite3.DatabaseError, OSError):
+                pass  # 辅助会话库不可用时仍可按联系人和分片映射。
+        tables, usernames = set(), set(selectors) | set(sessions) | set(contacts) | {TARGET}
+        known = {message_table(name).lower() for name in usernames}
+        stats, pending = {}, {}
         for path in self.files:
             if path.stat().st_size == 0:
                 continue
             with self.database(path) as con:
-                tables.update(message_tables(con))
-                usernames.update(shard_usernames(con))
-        catalog = build_catalog(contacts, usernames, tables)
+                shard = message_tables(con)
+                tables.update(shard)
+                new = shard_usernames(con) - usernames
+                usernames.update(new)
+                known.update(message_table(name).lower() for name in new)
+                accumulate_stats(con, shard & known, stats)
+                pending[path] = shard - known
+        # 有些群仅在后续分片出现名称映射，只补查这些群的聚合值。
+        for path, missing in pending.items():
+            if mapped := missing & known:
+                with self.database(path) as con:
+                    accumulate_stats(con, mapped, stats)
+        catalog = build_catalog(contacts, usernames, tables, sessions, stats)
         unknown = len(tables - {message_table(chat["username"]).lower() for chat in catalog})
         return contacts, catalog, unknown
 
@@ -439,10 +772,13 @@ def deduplicate_messages(output: list[dict]) -> list[dict]:
 
 
 def save_chat(chat: dict, output: list[dict], shard_report: list[dict], since: int,
-              until: int, output_root: Path, contacts_available: bool) -> dict:
+              until: int, output_root: Path, contacts_available: bool, *, image_account=None,
+              wechat_version=None) -> dict:
     unique = deduplicate_messages(output)
+    disambiguate_senders(unique)
     metadata = {
         "chat": chat["name"], "chat_username": chat["username"], "chat_type": chat["type"],
+        "wechat_version": wechat_version,
         "timezone": "Asia/Shanghai",
         "range_start_inclusive": datetime.fromtimestamp(since, SHANGHAI).isoformat(),
         "range_end_exclusive": datetime.fromtimestamp(until, SHANGHAI).isoformat(),
@@ -451,8 +787,9 @@ def save_chat(chat: dict, output: list[dict], shard_report: list[dict], since: i
         "source": "本机 Windows 微信数据库的一致快照",
         "source_modified": False, "plaintext_database_saved": False, "keys_saved": False,
         "contacts_available": contacts_available,
-        "unresolved_sender_count": sum(not item["sender_username"] for item in unique),
-        "scope_note": "仅涵盖本机现存记录；媒体消息保留类型和可解析信息，未复制媒体文件本体。",
+        "unresolved_sender_count": sum(_is_unresolved_sender(item) for item in unique),
+        "scope_note": ("仅涵盖本机现存记录。普通图片见 image_export，转发内图片与其他媒体未复制。"
+                       if image_account is not None else "仅涵盖本机现存记录，未复制媒体文件本体。"),
         "shards": shard_report,
     }
     expanded = [entry for item in unique for entry in item.get("forwarded_messages", [])]
@@ -464,18 +801,105 @@ def save_chat(chat: dict, output: list[dict], shard_report: list[dict], since: i
     stamp = datetime.fromtimestamp(until, SHANGHAI).strftime("%Y%m%d_%H%M%S")
     label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", chat["name"])[:80].strip(" .") or "会话"
     folder = output_root / (label + "_" + stamp + "_" + uuid.uuid4().hex[:6])
-    txt_path, json_path = write_exports(folder, metadata, unique)
-    report = validate_exports(txt_path, json_path)
-    return {"status": "complete", "chat": chat["name"], "chat_username": chat["username"], "messages": len(unique), "expanded_messages": len(expanded), "range_start": metadata["range_start_inclusive"], "range_end_exclusive": metadata["range_end_exclusive"], "text_file": str(txt_path), "json_file": str(json_path), "validation_file": str(folder / "验证报告.json"), "forwarded_type_counts": report["forwarded_type_counts"]}
+    with export_stage("output_write", "write_failed", "聊天文件写入失败", "检查目录权限及可用空间"):
+        txt_path, json_path = write_exports(folder, metadata, unique, image_account=image_account)
+    with export_stage("output_validate", "validation_failed", "导出文件回读核验失败", "不要将本次文件作为完整结果交付"):
+        report = validate_exports(txt_path, json_path)
+    return {**report, "status": "complete", "chat": chat["name"], "chat_username": chat["username"],
+            "messages": len(unique), "expanded_messages": len(expanded), "range_start": metadata["range_start_inclusive"],
+            "text_file": str(txt_path), "json_file": str(json_path), "validation_file": str(folder / "验证报告.json")}
+
+
+def _lookup_originals(con: sqlite3.Connection, username: str, ids: set[str], originals: dict) -> None:
+    """仅反查当前会话被引用的元数据，数字发送方 ID 只能在当前分片解释。"""
+    table = message_table(username)
+    if not ids or not con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE", (table,)
+    ).fetchone():
+        return
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND lower(name)='name2id'").fetchone():
+        return
+    requested = sorted(ids)
+    for offset in range(0, len(requested), 500):
+        batch = requested[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        sql = (f'SELECT server_id, local_type, real_sender_id FROM "{table}" '
+               f'WHERE server_id IN ({placeholders})')
+        rows = con.execute(sql, batch).fetchall()
+        if not rows:
+            continue
+        sender_ids = {row[2] for row in rows}
+        params = ",".join("?" for _ in sender_ids)
+        names = dict(con.execute(f"SELECT rowid, user_name FROM Name2Id WHERE rowid IN ({params})", tuple(sender_ids)))
+        for server_id, local_type, sender_id in rows:
+            if sender := personal_username(names.get(sender_id)):
+                originals[str(server_id)] = {"sender_username": sender, "local_type": local_type}
+
+
+def _read_messages(account: LocalAccount, selected: list[dict], contacts: dict, since: int, until: int,
+                   include_images=False):
+    output = {chat["username"]: [] for chat in selected}
+    reports = {name: [] for name in output}
+    originals = {name: {} for name in output}
+    # 记录首次看到引用的分片，较早的分片可能在此之前已关闭。
+    requested = {name: {} for name in output}
+    for index, path in enumerate(account.files):
+        if path.stat().st_size == 0:
+            for report in reports.values():
+                report.append({"database": path.name, "status": "empty", "messages": 0})
+            continue
+        with account.database(path) as con:
+            for name, items in output.items():
+                rows = selected_rows(con, since, until, name)
+                for row in rows:
+                    item = format_message(row, account.own_username, path.name, contacts,
+                                          defer_quotes=True, include_images=include_images)
+                    item["chat_username"] = name
+                    items.append(item)
+                    if item["server_id"] and personal_username(item["sender_username"]):
+                        originals[name][item["server_id"]] = {
+                            key: item[key] for key in ("sender_username", "local_type", "content")
+                        }
+                    svrid = item.get("app_message", {}).get("quoted_svrid", "")
+                    if re.fullmatch(r"[1-9][0-9]*", svrid) and svrid != item["server_id"]:
+                        requested[name].setdefault(svrid, index)
+                reports[name].append({"database": path.name, "status": "authenticated_and_checked", "messages": len(rows)})
+                _lookup_originals(con, name, requested[name].keys() - originals[name].keys(), originals[name])
+
+    # 仅在仍有未命中的跨分片引用时回看早先分片，不重新查询任何正文。
+    for index, path in enumerate(account.files):
+        pending = {name: {sid for sid, first in ids.items() if index < first and sid not in originals[name]}
+                   for name, ids in requested.items()}
+        if not any(pending.values()) or path.stat().st_size == 0:
+            continue
+        with account.database(path) as con:
+            for name, ids in pending.items():
+                if ids:
+                    _lookup_originals(con, name, ids, originals[name])
+    for name, items in output.items():
+        for item in items:
+            card = item.get("app_message", {})
+            if card.get("kind") == "quote":
+                svrid = card["quoted_svrid"]
+                sources = originals[name] if svrid in requested[name] and svrid != item["server_id"] else {}
+                _attach_reference(item, account.own_username, contacts, sources)
+    return output, reports
 
 
 def export(since: int, until: int, output_root: Path, db_dir: Path | None = None,
-           chats: list[str] | None = None, list_only: bool = False, search: str = "") -> dict:
+           chats: list[str] | None = None, list_only: bool = False, search: str = "",
+           include_images: bool = False, wechat_version=None) -> dict:
     selectors = chats if chats is not None else [TARGET]
     if not selectors or any(not selector.strip() for selector in selectors):
         raise ValueError("会话名称或 ID 不能为空")
-    with LocalAccount(db_dir) as account:
-        contacts, catalog, unknown = account.catalog(selectors)
+    if include_images and list_only:
+        raise ValueError("列出会话不能同时归档图片")
+    reader = LocalAccount(db_dir)
+    if include_images:
+        reader.include_images = True
+    with reader as account:
+        with export_stage("catalog_build", "catalog_failed", "无法建立会话目录", "核对联系人和分片格式与微信版本"):
+            contacts, catalog, unknown = account.catalog(selectors)
         if list_only:
             matches = search_chats(catalog, search)
             result = {"status": "listed", "chat_count": len(matches), "chats": [public_chat(chat) for chat in matches],
@@ -484,28 +908,24 @@ def export(since: int, until: int, output_root: Path, db_dir: Path | None = None
             print(json.dumps(result, ensure_ascii=False), flush=True)
             return result
         selected = resolve_chats(catalog, selectors)
-        output = {chat["username"]: [] for chat in selected}
-        reports = {chat["username"]: [] for chat in selected}
-        for path in account.files:
-            if path.stat().st_size == 0:
-                for report in reports.values():
-                    report.append({"database": path.name, "status": "empty", "messages": 0})
-                continue
-            with account.database(path) as con:
-                for chat in selected:
-                    username = chat["username"]
-                    rows = selected_rows(con, since, until, username)
-                    for row in rows:
-                        item = format_message(row, account.own_username, path.name, contacts)
-                        item["chat_username"] = username
-                        output[username].append(item)
-                    reports[username].append({"database": path.name, "status": "authenticated_and_checked", "messages": len(rows)})
+        with export_stage("message_query", "message_query_failed", "读取会话或解析合并转发失败",
+                          "核对消息表格式与转发明细，无法完整解析时停止交付"):
+            output, reports = _read_messages(account, selected, contacts, since, until, include_images)
         results = [save_chat(chat, output[chat["username"]], reports[chat["username"]], since, until,
-                             output_root, account.contact_file.is_file()) for chat in selected]
+                             output_root, account.contact_file.is_file(), image_account=account if include_images else None,
+                             wechat_version=wechat_version) for chat in selected]
     result = results[0] if len(results) == 1 else {
         "status": "complete", "chat_count": len(results),
         "messages": sum(item["messages"] for item in results), "exports": results,
     }
+    if len(results) > 1:
+        media = {key: sum(item["media_summary"][key] for item in results)
+                 for key in results[0]["media_summary"] if key != "images_requested"}
+        media["images_requested"] = include_images
+        refs = sum(item["unresolved_reference_count"] for item in results)
+        senders = sum(item["unresolved_sender_count"] for item in results)
+        result.update(media_summary=media, unresolved_reference_count=refs, unresolved_sender_count=senders,
+                      completeness=completeness(result["messages"], refs, senders, media))
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return result
 
@@ -518,8 +938,19 @@ def parse_datetime(value: str) -> datetime:
     return result.replace(tzinfo=SHANGHAI) if result.tzinfo is None else result
 
 
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+IMAGE_LIST_CONFLICT = "--include-images 与 --list-chats 互斥"
+
+
+class _CLIParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse 的原始消息可能包含用户传入的名称或路径。
+        if message == IMAGE_LIST_CONFLICT:
+            raise ExportError("arg_validate", "invalid_arguments", IMAGE_LIST_CONFLICT, "确认会话 ID 后再归档图片")
+        raise ExportError("arg_validate", "invalid_arguments", "参数无效或冲突", "请用 --help 核对会话参数和时间范围")
+
+
+def parse_args(argv=None, *, structured=False):
+    parser = (_CLIParser if structured else argparse.ArgumentParser)(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--chat", action="append", help="准确群名、好友备注/昵称或会话 ID；可重复指定")
     selection.add_argument("--list-chats", nargs="?", const="", metavar="关键字", help="仅列出本机会话；可按关键字搜索，不读取正文")
@@ -530,7 +961,10 @@ def parse_args(argv=None):
     parser.add_argument("--end", type=parse_datetime, help="结束时间，不含此时刻；与 --start 一起使用")
     parser.add_argument("--output-root", type=Path, default=Path.home() / "Documents" / "WeChat Exports")
     parser.add_argument("--db-dir", type=Path, help="明确指定本人账号的 db_storage 目录")
+    parser.add_argument("--include-images", action="store_true", help="试做普通图片归档，优先原图，缩略图兜底")
     args = parser.parse_args(argv)
+    if args.list_chats is not None and args.include_images:
+        parser.error(IMAGE_LIST_CONFLICT)
     if args.minutes is not None and args.minutes <= 0:
         parser.error("--minutes 必须是正整数")
     if args.end is not None and args.start is None:
@@ -550,17 +984,29 @@ def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    args, since, until = parse_args(argv)
     try:
-        export(since, until, args.output_root.expanduser().resolve(), args.db_dir,
-               args.chat, args.list_chats is not None, args.list_chats or "")
+        with export_stage("arg_validate", "invalid_arguments", "参数无效", "请核对时间范围和输出路径"):
+            args, since, until = parse_args(argv, structured=True)
+            output_root = args.output_root.expanduser().resolve()
+        export(since, until, output_root, args.db_dir,
+               args.chat, args.list_chats is not None, args.list_chats or "", args.include_images,
+               detect_wechat_version())
     except ChatSelectionError as exc:
-        print(json.dumps({"status": "needs_selection", "reason": str(exc), "query": exc.selector,
-                          "candidates": exc.candidates}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"status": "needs_selection", "stage": "chat_select", "error_code": "chat_selection_required",
+                          "reason": str(exc), "query": exc.selector, "candidates": exc.candidates,
+                          "wechat_version": detect_wechat_version()}, ensure_ascii=False), file=sys.stderr)
         return 2
     except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError) as exc:
-        print(json.dumps({"status": "failed", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
-        return 1
+        error = exc if isinstance(exc, ExportError) else ExportError(
+            "message_query", "export_failed", "导出未完成", "核对参数、文件权限和微信版本，反馈脱敏诊断")
+        result = {"status": "failed", "stage": error.stage, "error_code": error.error_code,
+                  "reason": error.reason, "hint": error.hint, "wechat_version": detect_wechat_version()}
+        if isinstance(error, AccountSelectionError):
+            result.update(status="needs_account_selection", candidates=error.candidates)
+        print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+        if error.stage == "arg_validate" and error.reason == IMAGE_LIST_CONFLICT:
+            return 2
+        return 2 if isinstance(error, AccountSelectionError) else 1
     return 0
 
 

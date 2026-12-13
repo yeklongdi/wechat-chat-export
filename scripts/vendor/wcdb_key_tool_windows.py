@@ -29,12 +29,12 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import glob
 import hashlib
 import hmac as hmac_mod
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
 import struct
@@ -782,34 +782,57 @@ def _save_results(db_files: list, salt_to_dbs: dict, key_map: dict, db_dir: str,
 # Config Detection（读微信本地 ini 配置定位数据目录）
 # ============================================================
 
-def auto_detect_db_dir() -> str | None:
-    """读取 %APPDATA%\\Tencent\\xwechat\\config\\*.ini 找到数据根目录，
-    再匹配 xwechat_files\\*\\db_storage。"""
-    appdata = os.environ.get("APPDATA", "")
-    config_dir = os.path.join(appdata, "Tencent", "xwechat", "config")
-    if not os.path.isdir(config_dir):
-        return None
+def _get_windows_documents_dir() -> str:
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(0, 5, 0, 0, buf) == 0 and buf.value:
+            return buf.value
+    except (AttributeError, OSError):
+        pass
+    return str(Path.home() / "Documents")
 
-    data_roots: list[str] = []
-    for ini_file in glob.glob(os.path.join(config_dir, "*.ini")):
-        content = None
-        for enc in ("utf-8", "gbk"):
+
+def db_dir_candidate(directory: Path) -> dict:
+    directory = directory.resolve()
+    latest = 0.0
+    for path in directory.rglob("*"):
+        if path.suffix.lower() in {".db", ".db-wal"}:
             try:
-                with open(ini_file, "r", encoding=enc) as f:
-                    content = f.read(1024).strip()
-                break
-            except UnicodeDecodeError:
+                if path.is_file():
+                    latest = max(latest, path.stat().st_mtime)
+            except OSError:
+                # WAL 可能已被客户端合并或移除。
                 continue
-        if content and os.path.isdir(content):
-            data_roots.append(content)
+    return {"account_dir": directory.parent.name, "db_dir": str(directory), "last_active_ts": latest}
 
-    candidates: list[str] = []
-    for root in data_roots:
-        for match in glob.glob(os.path.join(root, "xwechat_files", "*", "db_storage")):
-            if os.path.isdir(match) and match not in candidates:
-                candidates.append(match)
 
-    return candidates[0] if candidates else None
+def find_db_dir_candidates() -> list[dict]:
+    """只读配置及文件时间，涵盖文档目录迁移和自定义存储位置。"""
+    documents = Path(_get_windows_documents_dir())
+    roots = {documents}
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        config = Path(appdata) / "Tencent" / "xwechat" / "config"
+        for ini in config.glob("*.ini"):
+            for encoding in ("utf-8-sig", "gbk"):
+                try:
+                    content = ini.read_text(encoding=encoding).strip()
+                    root = documents if content.casefold() == "mydocument:" else Path(content)
+                    if content and root.is_dir():
+                        roots.add(root)
+                    break
+                except UnicodeDecodeError:
+                    continue
+                except (OSError, ValueError):
+                    break
+    directories = {path.resolve() for root in roots
+                   for path in (root / "xwechat_files").glob("*/db_storage") if path.is_dir()}
+    return sorted(map(db_dir_candidate, directories), key=lambda item: (-item["last_active_ts"], item["db_dir"]))
+
+
+def auto_detect_db_dir() -> str | None:
+    candidates = find_db_dir_candidates()
+    return candidates[0]["db_dir"] if candidates else None
 
 
 # ============================================================

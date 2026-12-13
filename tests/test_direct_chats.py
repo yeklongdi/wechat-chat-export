@@ -167,7 +167,9 @@ def test_list_and_unknown_selection_do_not_read_bodies_or_write_files(account, m
 
     monkeypatch.setattr(target, "selected_rows", forbidden)
     result = target.export(100, 200, account.output, list_only=True, search="讨论")
-    assert result["chats"] == [{"name": "项目讨论群", "username": GROUP, "type": "group"}]
+    assert result["chats"] == [{"name": "项目讨论群", "username": GROUP, "type": "group",
+                                "message_count": 5, "last_message_time": "1970-01-01T08:03:20+08:00",
+                                "name_source": "contact"}]
     assert result["message_bodies_read"] is False
     assert result["files_written"] is False
     assert not account.output.exists()
