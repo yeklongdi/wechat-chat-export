@@ -6,7 +6,7 @@
 
 ## 首次使用
 
-已安装旧版的用户可直接查看[升级与自检](operation.md#升级与自检)。v3.1 支持将已有 JSON 转换为离线网页。
+已安装旧版的用户可直接查看[升级与自检](operation.md#升级与自检)。v3.1 支持将已有 JSON 转换为离线网页；v4.3 另提供本地资料库、只读阅读器与搜索、分类标签、图片浏览、统计、体检修复和备份恢复。
 
 准备 Windows 10/11、Git、Python 3.11+（支持 `sqlite3.deserialize`）和允许在本机运行 Skill 与 PowerShell 的 AI 客户端。首次安装依赖需要联网。导出前保持电脑微信已登录，确认测试会话的记录在这台电脑上可见。[查看版本核验情况](operation.md#账号与版本)。
 
@@ -45,6 +45,33 @@ python -B scripts/render_html.py 'D:\导出\测试群\聊天记录.json' --outpu
 双击同目录的 `聊天记录.html` 即可搜索、按发言人或类型筛选、跳转日期、查看引用和合并转发。网页内嵌样式与脚本，使用严格 CSP，不加载外部资源。仅主动点击有效的 HTTP 或 HTTPS 链接时才会打开外部网页。**HTML 含明文聊天记录**，图片仍在同级 `images/`，移动时请一起保管。
 
 独立脚本默认拒绝覆盖，确认要替换目标网页时加 `--overwrite`。导出时的 `验证报告.json` 用 `html_exported` 标记当次是否生成网页，生成时另记 `html_bytes` 和 `html_sha256`。事后转换不改写原报告。
+
+## 本地资料库与增量归档（v4.0–v4.3）
+
+如果希望把同一会话长期保存、反复更新，而不是每次新建导出目录，可以使用本地资料库。v4.0 提供离线导入旧 JSON、绑定当前微信会话后按需增量归档、固定离线网页、冲突核对、图片补齐、恢复点与独立备份；v4.1 增加只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准。v3.1 的单次导出和 `render_html.py` 继续可用，且不会自动入库；只有明确要求归档时才建库。
+
+在 Skill 根目录执行（路径为示意）：
+
+```powershell
+python -B scripts/archive.py init --alias 读书会
+python -B scripts/archive.py import --input 'D:\导出\读书会' --preview
+python -B scripts/archive.py import --input 'D:\导出\读书会' --apply --preview-id '<预览返回的 preview_id>'
+```
+
+旧 JSON 导入不需要登录微信。要接入当前微信会话的持续更新，再执行 `bind --chat '读书会' --from 2026-12-01`，之后用 `update --chat '读书会'`；打开 `status --chat '读书会'` 返回的 `page_file` 即可阅读（多库时加 `--library`）。默认资料库在 `%LOCALAPPDATA%\wechat-chat-export\libraries\`，可用 `--root` 指定其他私有目录。资料库、图片、网页、搜索索引、恢复点和备份都是本机明文，目录权限不等于加密；只处理本人或获授权的记录，不承诺零账号风险。
+
+升级后可在 Skill 根目录运行 `python -B scripts/check_env.py --version` 确认版本为 `4.3.0`；`archive_offline_ready` 表示离线归档所需文件及 Python SQLite 已就绪，`fts5`、`fts5_trigram`、`search_mode` 表示全文检索能力与当前模式（`fts5-trigram` 或降级 `like`）。完整命令、预览确认、冲突处理、备份恢复和退出码见[本地资料库与增量归档操作指南](archive.md)。
+
+### 阅读器、搜索、分类标签、统计与体检（v4.1–v4.3）
+
+- **只读阅读器**：`python -B scripts/archive.py serve --library 读书会` 启动仅监听 `127.0.0.1`、带随机令牌的前台阅读器；默认自动打开浏览器，`--no-open` 不打开；按 Ctrl+C 退出。启动第一行 JSON 的 `url` 已带 `token`，请直接使用该地址。阅读器不常驻、不读取微信、不提供写入接口；分类/标签编辑仍走 CLI。已有健康服务会复用 URL。
+- **跨会话搜索**：`python -B scripts/archive.py search --query '合同' --limit 20`；3 字及以上走 FTS5 trigram，1–2 字或环境不支持时降级 LIKE。`reindex` 可增量同步或重建独立索引 `search.sqlite3`；索引不进入备份，恢复后首次搜索会重建。
+- **分类与标签**：`category create '公司工作'`、`category set --chat '读书会' --category '公司工作'`、`tag create '重要资料'`、`tag attach --chat '读书会' --tag '重要资料'`。一个会话最多一个分类、可有多个标签；删除需 `--yes` 或交互确认，只解除关联。`list`、`search`、`status` 会显示分类/标签。
+- **图片与统计**：阅读器 `/images` 只列已归档可用图片（原图优先，否则缩略图），支持会话/日期/版本筛选、加载更多、灯箱和跳原消息；缺失/失败图片只在统计中显示。`python -B scripts/archive.py stats --chat '读书会'` 输出概览与月度、发言人、活跃时段、星期、类型等统计。
+- **体检与修复**：`python -B scripts/archive.py checkup` 只读体检；无 error 退出码 0（可含 warning），有 error 退出码 1。`repair --dry-run` 先看将处理项，`repair --apply` 只修可重建项（网页、搜索索引、过期预览/临时文件、孤立页图），不删除正式消息、图片对象、冲突、恢复点或备份。
+- **旧库迁移**：v4.0 的格式 1 库仍可阅读、搜索、导出和备份；会修改资料库的写命令需先 `python -B scripts/archive.py migrate`。先 `migrate --dry-run` 查看，迁移前建议 `backup`；迁移后旧版 v4.0 程序会以 `format_too_new` 拒绝打开。旧 v4.0 备份/恢复点仍可 `restore` 并自动迁移到格式 2。
+
+安全边界、BitLocker/EFS、加密容器与数据库加密的取舍见[安全与加密边界](security.md)。v4.3 未做真实微信端到端验收，合成测试不等于真机结论；浏览器测试为可选。
 
 ## 找群、带图和核对结果
 

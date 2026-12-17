@@ -515,7 +515,8 @@ def completeness(count, references, senders, media):
     return "complete"
 
 
-def write_exports(folder: Path, metadata: dict, messages: list[dict], *, image_account=None) -> tuple[Path, Path]:
+def write_exports(folder: Path, metadata: dict, messages: list[dict], *, image_account=None,
+                  images_requested: bool | None = None) -> tuple[Path, Path]:
     with export_stage("output_write", "output_permission_failed", "无法创建私有导出目录",
                       "检查目标目录写入权限及 Windows 访问控制设置"):
         private_output_folder(folder)
@@ -523,8 +524,9 @@ def write_exports(folder: Path, metadata: dict, messages: list[dict], *, image_a
         image_export.archive_images(image_account, metadata["chat_username"], messages, folder, private_output_folder)
     json_path = folder / "聊天记录.json"
     txt_path = folder / "聊天记录.txt"
+    requested = image_account is not None if images_requested is None else images_requested
     metadata = {**metadata, "unresolved_reference_count": unresolved_reference_count(messages),
-                "media_summary": media_summary(messages, image_account is not None)}
+                "media_summary": media_summary(messages, requested)}
     json_path.write_text(json.dumps({"metadata": metadata, "messages": messages}, ensure_ascii=False, indent=2), encoding="utf-8")
     lines = [
         f"会话：{metadata.get('chat', '文件传输助手')}",

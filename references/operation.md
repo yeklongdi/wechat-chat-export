@@ -16,7 +16,7 @@ git pull --ff-only origin main
 & "$env:LOCALAPPDATA\wechat-chat-export\venv\Scripts\python.exe" -B scripts/check_env.py
 ```
 
-只查本地版本可运行 `python -B scripts/check_env.py --version`。自检不联网，不读取微信，也不判断远端是否有新版。自定义环境请使用初始化时输出的 Python。自检结果中 `offline_html_ready` 表示现有 JSON 转网页所需的文件及 Python 已就绪，`export_environment_ready` 表示直接导出所需的平台、文件、Python 和模块检查通过。后者为假时退出码为 1，请按 `hints` 排查。通过自检不能确认微信版本兼容或登录状态。
+只查本地版本可运行 `python -B scripts/check_env.py --version`（当前为 `4.3.0`）。自检不联网，不读取微信，也不判断远端是否有新版。自定义环境请使用初始化时输出的 Python。自检结果中 `offline_html_ready` 表示现有 JSON 转网页所需的文件及 Python 已就绪，`archive_offline_ready` 表示离线归档所需文件（含 `archive_search.py`、`archive_reader.py`、`archive_taxonomy.py`、`archive_stats.py`、`archive_checkup.py` 等）及 Python SQLite 已就绪，`export_environment_ready` 表示直接导出所需的平台、文件、Python 和模块检查通过。`fts5`、`fts5_trigram` 表示 SQLite FTS5 与 trigram 分词是否可用，`search_mode` 为 `fts5-trigram` 或降级 `like`。`export_environment_ready` 为假时退出码为 1，请按 `hints` 排查；只做离线归档时以 `archive_offline_ready` 为准。通过自检不能确认微信版本兼容或登录状态。
 
 ## 选择群聊或好友
 
@@ -187,3 +187,84 @@ JSON 的 `sender`、`sender_username` 和 `display_sender` 分别保留原显示
 | `output_validate` | `validation_failed` | 回读或报告生成失败，不交付为已验证结果。 |
 
 反馈请提供 Windows 版本、微信完整版本、Skill 版本或下载日期、AI 客户端及版本、停止步骤、预期与实际结果，以及脱敏后的阶段码和提示。请勿提供账号、姓名、完整路径、候选清单、聊天正文、数据库、密钥或未脱敏截图。
+
+## 本地资料库与增量归档（v4.0–v4.3）
+
+v4.0 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的同时，新增 `scripts/archive.py` 本地资料库；v4.1 增加只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准。只有用户明确要求归档、持续保存、增量更新、资料库备份/恢复或使用阅读器/搜索/分类标签/统计/体检时，才操作资料库；单次导出和 `render_html.py` 不会自动入库。一个资料库对应一个微信账号，可包含多个会话；默认根目录为 `%LOCALAPPDATA%\wechat-chat-export\libraries\`，可用 `--root` 指定私有目录。库目录 `lib_<8hex>/` 内含 `archive.sqlite3`、`objects/`、`pages/chat_<8hex>/聊天记录.html` 与 `images/`、`recovery/`、`staging/`；v4.1 起另有可重建的 `search.sqlite3`，阅读器运行时另有 `reader.state`。目录权限为当前 Windows 用户与 SYSTEM 私有，资料为本地明文，权限不等于加密。v4.3 不常驻后台、不定时读取、不云同步、不写回微信。
+
+版本：`python -B scripts/check_env.py --version` 输出 `4.3.0`，资料库 `FORMAT_VERSION=2`。自检中 `archive_offline_ready` 表示离线归档所需文件及 Python SQLite 就绪，`offline_html_ready` 表示旧 JSON 转网页就绪，`export_environment_ready` 表示直接导出就绪；`fts5`、`fts5_trigram`、`search_mode` 表示 FTS5/trigram 能力与当前搜索模式（`fts5-trigram` 或降级 `like`）。`check_env.py` 的退出码仍由 `export_environment_ready` 决定，只做离线归档时以 `archive_offline_ready` 为准。
+
+**格式兼容**：格式 1（v4.0）库仍可被 v4.3 读取、搜索、统计、导出、校验和备份；会修改资料库的写命令（`import`、`bind`、`update`、`backfill`、`retry-images`、`rebuild-page`、`resolve`、`category`、`tag`、`repair`）返回 `migration_required`（退出码 1），需先 `migrate`。旧 v4.0 备份/恢复点仍可 `restore`，恢复时自动迁移到格式 2。迁移后旧版 v4.0 程序会以 `format_too_new` 拒绝打开；迁移前建议先 `backup`。
+
+### 入口与命令表
+
+入口为 `python -B scripts/archive.py <子命令>`。全局选项 `--root`、`--library` 放在子命令之后（`category`/`tag` 可放在动作之后）；`--library` 可传库 ID、别名或目录，只有一个库时可省略，多个库未指定时返回 `needs_library_selection`（退出码 2）。`restore` 的 `--root` 是恢复目标根目录，另有 `--source-root` 指定恢复点来源根目录。
+
+| 子命令 | 用途 | 关键参数 |
+|---|---|---|
+| `init` | 建立新的本地资料库（格式 2） | `[--alias 名称]`；返回 `notice`、`estimated_initial_bytes` |
+| `migrate` | 把 v4.0 格式 1 库迁移到格式 2 | `[--dry-run]` |
+| `list` | 列出资料库；带 `--library` 时列出该库会话 | `[--library ...] [--category ...] [--tag ...]` |
+| `status` | 查看库或会话的进度、覆盖、网页、分类标签、搜索索引、最近运行、恢复点 | `[--chat 会话]` |
+| `import` | 离线导入旧 JSON；先预览，确认后应用 | `--input 路径 ... --preview` 或 `--apply [--preview-id ID]` |
+| `bind` | 首次绑定微信账号和会话并归档 | `--chat 会话 [--from ISO、now、all 或 Nd] [--db-dir ...] [--include-images]` |
+| `update` | 按已确认范围增量更新并自动维护网页 | `--chat 会话 ... [--lookback-days 7] [--db-dir ...] [--include-images 或 --no-images]` |
+| `backfill` | 补查指定历史时段，不推进常规进度 | `--chat 会话 --start ISO --end ISO [--db-dir ...] [--include-images]` |
+| `retry-images` | 只重试已归档记录中仍缺的普通图片 | `--chat 会话 [--db-dir ...] [--include-images]` |
+| `rebuild-page` | 离线从资料库重建固定网页 | `[--chat 会话] [--replace-modified]` |
+| `review` | 查看待核对冲突 | `[--chat 会话] [--conflict ID] [--all]` |
+| `resolve` | 处理一条冲突 | `--conflict ID --decision keep-original、adopt-candidate 或 split` |
+| `export` | 另存独立 TXT、JSON、验证报告、网页和图片 | `--chat 会话 --output 新目录 [--no-images] [--no-html]` |
+| `search` | 跨会话搜索归档消息 | `--query ... [--chat ...] [--sender ...] [--type ...] [--start ...] [--end ...] [--limit 50] [--offset 0] [--sort relevance\|time] [--category ...] [--tag ...]` |
+| `reindex` | 增量同步、单会话重建或全量重建搜索索引 | `[--chat 会话 ...] [--force]` |
+| `serve` | 启动本机只读阅读器（仅 127.0.0.1，随机令牌） | `[--port 0] [--no-open]` |
+| `category` | 分类管理：`create`/`list`/`set`/`clear`/`rename`/`delete` | `create NAME [--sort-order N]`、`set --chat ... --category ...`、`delete NAME --yes` 等 |
+| `tag` | 标签管理：`create`/`list`/`attach`/`detach`/`delete` | `attach --chat ... --tag ...`、`delete NAME --yes` 等 |
+| `stats` | 资料库概览与单会话统计 | `[--chat 会话] [--json]` |
+| `checkup` | 只读体检：完整性、网页、索引、孤立文件、空间 | `[--chat 会话 ...] [--deep] [--json] [--details]` |
+| `repair` | 安全修复：重建网页/搜索索引、清理过期临时文件 | `[--pages] [--search-index] [--staging] [--dry-run\|--apply] [--replace-modified]` |
+| `verify` | 只读校验资料库、图片对象与网页摘要 | `[--chat 会话]` |
+| `backup` | 生成独立备份：数据库快照、全部被引用图片、完整性清单 | `--output 新目录` |
+| `restore` | 从独立备份或本地恢复点恢复到新目录并离线重建网页 | `--backup 目录 --root 新根` 或 `--recovery ID --library 来源库 [--source-root ...] --root 新根` |
+
+完整操作、示例、冲突处理、网页与恢复细节见[本地资料库与增量归档操作指南](archive.md)。
+
+### 与 v3.1 的关系
+
+- v3.1 的单次导出（`export_wechat.py`）和独立网页转换（`render_html.py`）继续保留，行为不变，不会自动建立或写入资料库。只有用户明确要求归档时才建库。
+- `import` 读取 v3.1 导出的 `聊天记录.json` 及同目录 `验证报告.json`；原文件和原报告不会被修改。缺报告时标为 `structure_only`，有报告且摘要一致时标为 `report_digest_match`；报告中的 `message_count` 与 JSON 不一致会按 `report_mismatch` 停止导入。输入路径或 JSON 为符号链接时拒绝导入。
+- `export` 从资料库另存独立副本，格式与 v3.1 的 TXT、JSON、验证报告、网页和图片一致；它不修改资料库，也不代替 `backup`。
+- v3.1 的 `--include-images` 是单次导出开关；v4.0 的图片偏好按会话记住，默认关闭，显式 `--include-images` 后保持开启；`update --no-images` 停止为该会话新增图片，不删除已有图片。语音、视频、表情、文件本体和转发内嵌图片仍不提取。
+- v3.1 的 `验证报告.json` 与 v4.0 的 `verify` 是两套校验：前者校验单次导出文件，后者校验资料库、图片对象和网页摘要。`verify` 只读，不修改资料库。
+
+### 退出码与脱敏反馈
+
+- stdout 为 JSON；失败时 stderr 为 JSON，包含 `status`、`stage`、`error_code`、`reason`、`hint`；选择类错误另含 `candidates`。
+- 退出码：`0` 成功（含 `status=partial`、网页待刷新、`checkup` 的 `ok`/`warning`、`repair` 的 `partial`）；`1` 失败（`status=failed` 或 `checkup` 的 `error`，如 `verify` 未通过、`arg_validate` 参数校验失败、`migration_required`、备份损坏、全部会话更新失败）；`2` 需要选择、重新预览、删除确认或写锁占用（`needs_library_selection`、`needs_selection`、`needs_account_selection`、`needs_preview`、`confirmation_required`、`library_busy`；命令行用法错误由 argparse 返回 2）。
+- **`library_busy` 是 `status=failed`、`error_code=library_busy`、退出码 2**，不是 `status` 值。写锁被占用时等待后重试，不要并发写入。
+- 结果中的 `write_status` 为 `committed`/`unchanged`，`content_status` 为 `complete`/`partial`，`page_status` 为 `published`/`pending`，并含 `counts`、`images`。`bind`、`backfill`、`retry-images` 在顶层返回这些字段；`import`、`update` 在 `chats[]` 中逐会话返回，顶层汇总 `counts`、`images` 与 `feedback`；`resolve` 返回 `write_status`、`page_status` 等，`rebuild-page` 返回逐会话 `page_status`。
+- `feedback` 是脱敏摘要，常见字段有 `operation`、`write_status`、`content_status`、`page_status`、`counts`、`images`、`library_id`、`chat_id`、`message`。命令返回的路径、会话名、账号、候选、正文和 `review` 内容只用于本机交付；公开反馈请用 `feedback` 或脱敏计数，不要整段转发路径、会话名、账号或正文。
+- 写锁：`import`（含预览）、`bind`、`update`、`backfill`、`retry-images`、`rebuild-page`、`resolve`、`migrate`、`backup`、`export`、`category`/`tag` 写操作、`repair --apply` 会占用写锁；`list`、`status`、`review`、`verify`、`checkup`、`stats`、`search`、`reindex`、`serve` 不占用写锁。写入用 SQLite 事务，网页在提交后发布；网页失败时资料已提交，`page_status=pending`，旧网页保留，之后 `rebuild-page` 即可。
+- 隐私：资料库、图片、网页、搜索索引、恢复点、备份和另存导出均为本地明文；仅处理本人或获授权记录，不承诺零账号风险。不要把真实聊天内容、账号、密钥、数据库或未脱敏截图发到公开反馈。详见[安全与加密边界](security.md)。
+
+### v4.1 阅读器与搜索（摘要）
+
+- `serve [--root ...] [--library ...] [--port 0] [--no-open]`：只监听 `127.0.0.1`、随机令牌、只读、前台运行、Ctrl+C 退出；启动第一行 JSON 含 `url`（带 `token`）、`port`、`host`、`readonly`、`index`；已有健康服务返回 `already_running` 并复用 URL。不常驻、不读取微信。
+- 路由：`/`、`/api/meta`、`/api/chats`、`/api/search`、`/api/stats`、`/api/images`、`/api/image/<sha>`、`/chat/<chat_id>/`、`/chat/<chat_id>/images/...`、`/images`、`/stats`、`/health`。所有页面/API 需 `token` 或 `X-Reader-Token`；校验 Host/Origin；CSP；无 CORS；无外部资源；只读 `archive.sqlite3`。`search.sqlite3` 是独立派生缓存，可能被阅读器建立/同步。
+- 固定网页 URL 参数：`?q=<关键词>&focus=<server_id 或 row:序号>&reader=1`。无参数行为不变；`reader=1` 显示“返回资料库”。旧 v4.0 网页仍可打开，但会忽略这些参数，只打开会话；需先 `migrate` 再 `rebuild-page`（或 `repair --pages --apply`）才有参数能力。
+- `search --query ...` 返回 `total`/`limit`/`offset`/`mode`/`results`/`chat_counts`/`index`；结果含 `chat`、`chat_id`、`sender`、`time`、`type`、`kind`、`snippet`、`matched_field`、`focus`、`category`、`tags`。3 字及以上走 FTS5 trigram，1–2 字或降级时 LIKE；引用/转发/卡片文本命中返回外层消息；待核对候选不入索引。
+- `reindex [--chat ...] [--force]`：增量同步/单会话重建/全量重建；索引缺失/损坏自动重建；写入命令提交后自动同步，失败不回滚资料库。索引不进入备份/恢复点。
+
+### v4.2 分类标签、图片浏览、统计与迁移（摘要）
+
+- 分类：`category create NAME [--sort-order N]`、`list`、`set --chat ... --category ...`、`clear --chat ...`、`rename OLD NEW`、`delete NAME --yes`。标签：`tag create NAME`、`list`、`attach --chat ... --tag ...`、`detach --chat ... --tag ...`、`delete NAME --yes`。
+- 一个会话 0/1 个分类、多个标签；重名不区分大小写；删除只解除关联；删除需 `--yes` 或交互确认，非交互返回 `confirmation_required`（退出码 2）。写操作走写锁/恢复点/`runs`，不改 `content_version`，有变化时 `library.revision+1`。`list --category/--tag`、`search --category/--tag`、`status` 输出分类/标签。
+- 阅读器 `/images` 只列已归档可用图片（best asset：原图优先，否则缩略图），按会话/日期/版本筛选，分页/加载更多，灯箱，跳原消息；缺失/失败不列入但统计显示；不重新提取媒体。`/stats` 与 `archive.py stats` 展示概览和单会话月度、发言人、活跃时段、星期、类型、图片与完整性统计。
+- `migrate --dry-run` / `migrate`：有数据时先建恢复点，新增 `categories`/`chat_categories`/`tags`/`chat_tags`，`format_version=2`，`revision+1`；失败不改原库；旧版 v4.0 程序会 `format_too_new`；迁移前建议 `backup`。
+
+### v4.3 体检、修复、安全与性能（摘要）
+
+- `checkup [--chat ...] [--deep] [--json] [--details]`：只读；`status=ok|warning|error`；`summary`、`checks[]`；无 error 退出码 0（可含 warning），有 error 退出码 1。检查 SQLite 完整性/外键、格式版本、消息摘要/server_id、覆盖/缺口、待核对/未确认、缺图/失败图、图片对象（`--deep` 全量 SHA）、网页、搜索索引、`runs`/`sources`、孤立文件、空间/恢复点。默认不输出正文/会话名/路径，`--details` 才本地显示。
+- `repair [--pages] [--search-index] [--staging] [--dry-run|--apply] [--replace-modified]`：`--dry-run`/`--apply` 必须二选一；未指定范围默认全部；只修可重建项（网页、搜索索引、过期预览/临时文件、孤立页图），不删正式消息、图片对象、冲突、恢复点或备份；`--apply` 走写锁/恢复点/`runs`；`--dry-run` 只读；故障隔离，不产生半批数据。
+- 安全：恢复清单严格校验、`safe_path`、对象 SHA-256、`verify`/`checkup` 报告孤立对象但不自动删除、阅读器令牌/回环/Host/Origin/CSP。加密：仍为本地明文，v4.3 只评估不内置；建议 BitLocker/EFS/加密容器；内置加密另立 v5.0。详见[安全与加密边界](security.md)。
+- 性能：`tests/benchmark_library.py` 生成合成基准，报告见 `微信聊天导出工具内容/reports/`；数字为合成数据、单机、单次结果，不含真实微信。100k 目标：预览 ≤25s、首次应用 ≤50s、新增 100 条 ≤25s、网页重建 ≤22s、常见 ≥3 字搜索 P95 ≤200ms、`checkup` ≤20s；1M 至少完成导入/搜索/分页/体检并记录，不设硬门槛。以最终报告为准。

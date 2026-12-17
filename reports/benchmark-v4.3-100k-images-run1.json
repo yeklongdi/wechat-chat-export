@@ -1,0 +1,68 @@
+{
+  "schema": "wechat-chat-export-benchmark/1",
+  "generated_at": "2026-12-18T06:05:08+08:00",
+  "environment": {
+    "python": "3.12.10",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "sqlite": "3.49.1",
+    "cpu_count": 8,
+    "fts_mode": "fts5-trigram"
+  },
+  "scenario": {
+    "messages": 100000,
+    "chats": 10,
+    "images": 1000,
+    "synthetic": true,
+    "notes": "合成数据、本机单次结果；不代表真实微信或所有电脑"
+  },
+  "metrics": {
+    "generation_s": 4.27,
+    "init_s": 0.534,
+    "preview_s": 25.73,
+    "first_apply_s": 48.23,
+    "first_apply_search_index_ms": 5012.5,
+    "reimport_same_s": 9.46,
+    "new_100_apply_s": 3.33,
+    "rebuild_all_pages_s": 13.66,
+    "reindex_force_s": 5.37,
+    "index_mode": "fts5-trigram",
+    "search_selective_p95_ms": 56.3,
+    "search_selective_median_ms": 41.1,
+    "search_broad_ms": 554.3,
+    "search_broad_total": 99100,
+    "search_pagination_ms": 812.4,
+    "checkup_s": 10.6,
+    "checkup_status": "ok",
+    "checkup_summary": {
+      "errors": 0,
+      "warnings": 0,
+      "infos": 13,
+      "checks": 13
+    },
+    "stats_chat_s": 0.49,
+    "reader_home_ms": 450.4,
+    "backup_s": 10.82,
+    "backup_asset_count": 1000,
+    "restore_s": 50.87,
+    "restored_verify_s": 8.17,
+    "restored_search_rebuild_ms": 5299.3,
+    "restored_deep_checkup_s": 12.06,
+    "restored_deep_checkup_status": "ok",
+    "image_browser": {
+      "browse_ms": 1446.5,
+      "first_image_fetch_ms": 9.8,
+      "total": 1000
+    },
+    "disk": {
+      "library_bytes": 257145657,
+      "db_bytes": 93229056,
+      "search_bytes": 46985216,
+      "pages_bytes": 23487569,
+      "objects_bytes": 83900,
+      "recovery_bytes": 93359723
+    },
+    "peak_rss_mb": 240.5,
+    "total_wall_s": 213.23
+  },
+  "status": "complete"
+}

@@ -135,6 +135,25 @@ def _entry(item: dict, base_dir: Path | None, *, forwarded=False) -> dict:
 
 
 def _overview(meta: dict, rows: list[dict]) -> str:
+    archive = meta.get("archive")
+    if isinstance(archive, dict):
+        count = archive.get("message_count", len(rows))
+        parts = [f"{count} 条归档消息"]
+        expanded = archive.get("forwarded_count", 0)
+        if expanded:
+            parts.append(f"合并转发内 {expanded} 条")
+        total = archive.get("image_total", 0)
+        if total:
+            parts.append(f"可用图片 {archive.get('image_available', 0)}/{total}")
+        pending = archive.get("pending_conflicts", 0)
+        if pending:
+            parts.append(f"待核对 {pending} 条")
+        gaps = archive.get("known_gaps") or []
+        if gaps:
+            parts.append(f"已知缺口 {len(gaps)} 段")
+        if not count:
+            parts.append("空")
+        return " · ".join(parts)
     parts = [f"{len(rows)} 条消息"]
     expanded = sum(len(row.get("forwarded_messages", [])) for row in rows)
     if expanded:
@@ -158,6 +177,69 @@ def _overview(meta: dict, rows: list[dict]) -> str:
     return " · ".join(parts)
 
 
+def _archive_line(meta: dict) -> str:
+    archive = meta.get("archive")
+    if not isinstance(archive, dict):
+        return ""
+    parts = []
+    generated = _text(archive.get("generated_at"))
+    if generated:
+        parts.append("内容生成时间 " + generated.replace("T", " ").removesuffix("+08:00"))
+    parts.append(f"已归档消息 {archive.get('message_count', 0)} 条")
+    parts.append(f"待核对 {archive.get('pending_conflicts', 0)} 条")
+    gaps = archive.get("known_gaps") or []
+    if gaps:
+        ranges = [_gap_label(gap) for gap in gaps if isinstance(gap, dict)]
+        parts.append(f"已知缺口 {len(gaps)} 段" + ("（" + "；".join(ranges) + "）" if ranges else ""))
+    else:
+        parts.append("已知缺口 0 段")
+    unresolved = archive.get("unresolved_reference_count", 0)
+    if unresolved:
+        parts.append(f"未确认引用 {unresolved} 条")
+    return " · ".join(parts)
+
+
+def _gap_label(gap: dict) -> str:
+    start, end = _text(gap.get("start")), _text(gap.get("end"))
+    try:
+        left, right = datetime.fromisoformat(start), datetime.fromisoformat(end)
+        if left.tzinfo is None:
+            left = left.replace(tzinfo=SHANGHAI)
+        if right.tzinfo is None:
+            right = right.replace(tzinfo=SHANGHAI)
+        left, right = left.astimezone(SHANGHAI), right.astimezone(SHANGHAI)
+        if (left.day == 1 and left.hour == left.minute == left.second == 0
+                and right.day == 1 and right.hour == right.minute == right.second == 0
+                and left.year == right.year and right.month == left.month + 1):
+            return f"{left.year} 年 {left.month} 月未核对"
+    except (ValueError, TypeError):
+        pass
+    return (start.replace("T", " ").removesuffix("+08:00") + " 至 "
+            + end.replace("T", " ").removesuffix("+08:00") + " 未核对")
+
+
+def _header_fields(meta: dict, rows: list[dict] | None = None) -> dict:
+    bounds = [_text(meta.get(key)) for key in ("range_start_inclusive", "range_end_exclusive")]
+    if not all(bounds) and rows:
+        bounds = [rows[0]["time"], rows[-1]["time"]]
+    times = " 至 ".join(t.replace("T", " ").removesuffix("+08:00") for t in bounds if t)
+    return {
+        "title": html.escape(_text(meta.get("chat")) or "聊天记录", quote=True),
+        "range": html.escape(times, quote=True),
+        "overview": html.escape(_overview(meta, rows or []), quote=True),
+        "archive": html.escape(_archive_line(meta), quote=True),
+    }
+
+
+def _project(item: dict, base_dir: Path | None, authors: dict) -> dict:
+    row = _entry(item, base_dir)
+    if row["kind"] != "system":
+        account = _text(item.get("sender_username"))
+        identity = (row["mine"], account, "" if account else row["display_sender"])
+        row["author"] = authors.setdefault(identity, len(authors) + 1)
+    return row
+
+
 def render_html_document(data: dict, *, base_dir: Path | None = None) -> str:
     """生成独立网页。传入网页所在目录时还会检查图片文件是否实际可用。"""
     if base_dir is not None and base_dir.drive.startswith("\\\\"):
@@ -168,28 +250,76 @@ def render_html_document(data: dict, *, base_dir: Path | None = None) -> str:
     # 网页用导出内的序号区分同名账号，不额外嵌入原始账号字段。
     authors = {}
     for item in _messages(data.get("messages")):
-        row = _entry(item, base_dir)
-        if row["kind"] != "system":
-            account = _text(item.get("sender_username"))
-            identity = (row["mine"], account, "" if account else row["display_sender"])
-            row["author"] = authors.setdefault(identity, len(authors) + 1)
-        rows.append(row)
+        rows.append(_project(item, base_dir, authors))
     payload = {"group": meta.get("chat_type") == "group", "messages": rows}
-    bounds = [_text(meta.get(key)) for key in ("range_start_inclusive", "range_end_exclusive")]
-    if not all(bounds) and rows:
-        bounds = [rows[0]["time"], rows[-1]["time"]]
-    times = " 至 ".join(t.replace("T", " ").removesuffix("+08:00") for t in bounds if t)
-    fields = {
-        "title": html.escape(_text(meta.get("chat")) or "聊天记录", quote=True),
-        "range": html.escape(times, quote=True),
-        "overview": html.escape(_overview(meta, rows), quote=True),
-        "payload": json.dumps(payload, ensure_ascii=False, separators=(",", ":")).translate(SCRIPT_ESCAPES),
-    }
+    fields = _header_fields(meta, rows)
+    fields["payload"] = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).translate(SCRIPT_ESCAPES)
     template = TEMPLATE.read_text(encoding="utf-8")
     if CSP not in template or DATA_TAG + "{{payload}}</script>" not in template:
         raise ValueError("HTML 模板缺少安全策略或聊天数据区")
     # 一次替换，聊天内容即使含有模板标记也不会被二次解析。
     return re.sub(r"{{(\w+)}}", lambda match: fields[match[1]], template)
+
+
+def render_html_to_file(meta: dict, messages, output_path: Path, *, base_dir: Path | None = None) -> dict:
+    """把归档网页分批写入目标文件，避免一次构造完整的内嵌消息列表。"""
+    if base_dir is not None and base_dir.drive.startswith("\\\\"):
+        raise ValueError("仅支持本地目录")
+    _object(meta)
+    template = TEMPLATE.read_text(encoding="utf-8")
+    if CSP not in template or DATA_TAG + "{{payload}}</script>" not in template:
+        raise ValueError("HTML 模板缺少安全策略或聊天数据区")
+    fields = _header_fields(meta, None)
+    prefix, suffix = template.split("{{payload}}", 1)
+    prefix = re.sub(r"{{(\w+)}}", lambda match: fields.get(match[1], ""), prefix)
+    suffix = re.sub(r"{{(\w+)}}", lambda match: fields.get(match[1], ""), suffix)
+    file_digest = hashlib.sha256()
+    payload_digest = hashlib.sha256()
+    total = 0
+    count = 0
+    authors: dict = {}
+    with Path(output_path).open("wb") as stream:
+        file_buffer = bytearray()
+        payload_buffer = bytearray()
+
+        def flush() -> None:
+            nonlocal total
+            if not file_buffer:
+                return
+            stream.write(file_buffer)
+            file_digest.update(file_buffer)
+            if payload_buffer:
+                payload_digest.update(payload_buffer)
+                payload_buffer.clear()
+            total += len(file_buffer)
+            file_buffer.clear()
+
+        def write(data: bytes, *, payload: bool = False) -> None:
+            file_buffer.extend(data)
+            if payload:
+                payload_buffer.extend(data)
+            if len(file_buffer) >= 1024 * 1024:
+                flush()
+
+        write(prefix.encode("utf-8"))
+        head = ('{"group":' + ("true" if meta.get("chat_type") == "group" else "false") + ',"messages":[').encode("utf-8")
+        write(head, payload=True)
+        for item in messages:
+            row = _project(item, base_dir, authors)
+            encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+            if ("<" in encoded or ">" in encoded or "&" in encoded
+                    or "\u2028" in encoded or "\u2029" in encoded):
+                encoded = encoded.translate(SCRIPT_ESCAPES)
+            encoded = encoded.encode("utf-8")
+            if count:
+                write(b",", payload=True)
+            write(encoded, payload=True)
+            count += 1
+        write(b"]}", payload=True)
+        write(suffix.encode("utf-8"))
+        flush()
+    return {"message_count": count, "html_bytes": total, "html_sha256": file_digest.hexdigest(),
+            "payload_sha256": payload_digest.hexdigest()}
 
 
 def _write(json_path: Path, output_path: Path | None, overwrite: bool) -> tuple[Path, int, bytes]:

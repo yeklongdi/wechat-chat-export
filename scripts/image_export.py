@@ -290,14 +290,14 @@ def is_image_message(item):
     return message.normalize_type(str(item.get("local_type", ""))) == "3"
 
 
-def archive_images(account, username, messages, folder, make_private):
+def iter_images(account, username, messages):
+    """逐张产出 (消息, 解码结果)；结果含明文 data，供单次导出或资料库对象存储复用。"""
     images = [item for item in messages if is_image_message(item)]
     if not images:
         return
     index = ImageIndex(account.root.parent, username)
     index.load(account, images)
     candidates = [index.candidates(item) for item in images]
-    saved = {}
     keys = (None, None)
     samples = _v2_samples(index.root, chain.from_iterable(candidates))
     if first := next(samples, None):
@@ -318,23 +318,33 @@ def archive_images(account, username, messages, folder, make_private):
                     reason = str(exc) if str(exc) in {"image_key_unavailable", "wxgf_unsupported"} else "decode_failed"
                     result = {"status": "failed", "reason": reason}
                     continue
-                digest = hashlib.sha256(plain).hexdigest()
-                duplicate = digest in saved
-                if not duplicate:
-                    if not saved:
-                        make_private(folder / "images")
-                    relative = f"images/{len(saved)+1:04d}_{digest[:12]}.{ext}"
-                    with (folder / relative).open("xb") as stream:
-                        stream.write(plain)
-                    saved[digest] = relative
-                result = {"status": "exported", "relative_path": saved[digest], "bytes": len(plain),
-                          "sha256": digest, "deduplicated": duplicate,
-                          "variant": "thumbnail" if path.stem.lower().endswith("_t") else "original"}
+                result = {"status": "exported", "bytes": len(plain), "sha256": hashlib.sha256(plain).hexdigest(),
+                          "variant": "thumbnail" if path.stem.lower().endswith("_t") else "original",
+                          "ext": ext, "data": plain}
                 break
-            item.update(image_export=result, media_exported=result["status"] == "exported",
-                        content=image_label(result))
+            yield item, result
     finally:
         keys = None
+
+
+def archive_images(account, username, messages, folder, make_private):
+    saved = {}
+    for item, result in iter_images(account, username, messages):
+        if result["status"] == "exported":
+            digest = result["sha256"]
+            duplicate = digest in saved
+            if not duplicate:
+                if not saved:
+                    make_private(folder / "images")
+                relative = f"images/{len(saved)+1:04d}_{digest[:12]}.{result['ext']}"
+                with (folder / relative).open("xb") as stream:
+                    stream.write(result["data"])
+                saved[digest] = relative
+            info = {"status": "exported", "relative_path": saved[digest], "bytes": result["bytes"],
+                    "sha256": digest, "deduplicated": duplicate, "variant": result["variant"]}
+        else:
+            info = {"status": result["status"], "reason": result["reason"]}
+        item.update(image_export=info, media_exported=info["status"] == "exported", content=image_label(info))
 
 
 def validate_image(folder, item, verified):
