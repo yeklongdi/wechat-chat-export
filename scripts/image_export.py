@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import struct
 import xml.etree.ElementTree as ET
 
@@ -16,6 +15,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 
 from chat_catalog import seconds
+from export_paths import IMAGE_PATH, safe_path
 from vendor import message
 
 INDEX_FILES = ("message/message_resource.db", "hardlink/hardlink.db")
@@ -24,22 +24,6 @@ V1, V2 = b"\x07\x08V1\x08\x07", b"\x07\x08V2\x08\x07"
 MAGIC = ((b"\xff\xd8\xff", "jpg"), (b"\x89PNG\r\n\x1a\n", "png"),
          (b"GIF87a", "gif"), (b"GIF89a", "gif"), (b"RIFF", "webp"))
 HEX_ID = re.compile(r"[a-fA-F0-9]{32}")
-
-
-def safe_path(root: Path, source: Path) -> bool:
-    """逐级拒绝链接、Windows 联接点、上级目录和备用数据流，再检查实际位置。"""
-    try:
-        current = root
-        for part in source.relative_to(root).parts:
-            if part == ".." or part.endswith((" ", ".")) or ":" in part:
-                return False
-            current /= part
-            info = current.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                return False
-        return source.resolve(strict=True).is_relative_to(root.resolve(strict=True))
-    except (OSError, RuntimeError, ValueError):
-        return False
 
 
 def extract_resource_id_from_packed_info(blob) -> str:
@@ -360,7 +344,7 @@ def validate_image(folder, item, verified):
         raise ValueError("图片状态不一致")
     if status == "exported":
         relative = info.get("relative_path", "")
-        if not re.fullmatch(r"images/[0-9]{4,}_[a-f0-9]{12}\.(jpg|png|gif|webp)", relative):
+        if not IMAGE_PATH.fullmatch(relative):
             raise ValueError("图片路径不合法")
         path = folder / relative
         if not safe_path(folder, path) or not path.is_file() or not path.stat().st_size:

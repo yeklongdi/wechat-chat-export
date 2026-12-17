@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<style>
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; color: #222; background: #EDEDED; font: 14px/1.6 "Microsoft YaHei", "PingFang SC",
+    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  overflow-wrap: anywhere;
+}
+.wrap { max-width: 860px; margin: auto; padding: 0 18px; }
+header, nav { background: #FFFFFF; border-bottom: 1px solid #E5E5E5; }
+header .wrap { padding-block: 15px 12px; }
+.heading { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: center; justify-content: space-between; }
+h1 { font-size: 16px; font-weight: 600; margin: 0; }
+.summary, .sender, .detail, .quote, nav, .empty { font-size: 13px; color: #666666; }
+.range, .stamp, .system, .caption { font-size: 12px; color: #666666; }
+.range:not(:empty) { margin-top: 3px; }
+#unavailable { color: #925000; }
+#earlier { display: block; margin: 12px auto; }
+nav { position: sticky; top: 0; z-index: 1; }
+.tools, .search, footer, .actions { display: flex; align-items: center; gap: 8px; }
+.tools { padding-block: 10px; }
+.search { flex: 1; min-width: 0; gap: 4px; }
+input, select, button {
+  font: inherit; font-size: 13px; color: #333; background: #FFFFFF; border: 1px solid #E5E5E5;
+  border-radius: 4px; padding: 5px 9px; min-height: 32px; min-width: 0;
+}
+select, button, a { cursor: pointer; }
+button, select { white-space: nowrap; }
+button:hover:enabled, select:hover { background: #F5F5F5; }
+button:disabled { cursor: default; color: #999; }
+:focus-visible, .located { outline: 2px solid #07C160; outline-offset: 2px; }
+input { flex: 1; width: 100%; background: #F5F5F5; }
+input:focus { background: #FFFFFF; }
+select { max-width: 150px; text-overflow: ellipsis; }
+#hits { font-size: 12px; margin-inline: 4px; white-space: nowrap; }
+#hits:empty { display: none; }
+#messages { padding-block: 2px 12px; }
+.row { display: flex; flex-direction: column; align-items: flex-start; margin: 14px 0; }
+.mine { align-items: flex-end; }
+.sender { margin: 0 2px 3px; }
+.stamp, .system {
+  width: fit-content; margin: 20px auto 16px; text-align: center; background: #E1E1E1;
+  border-radius: 4px; padding: 2px 9px;
+}
+.system { margin-block: 14px; max-width: 88%; padding: 4px 10px; }
+.bubble {
+  max-width: 76%; background: #FFFFFF; border: 1px solid #E5E5E5;
+  border-radius: 6px; padding: 9px 13px;
+}
+.mine .bubble { background: #95EC69; border-color: #95EC69; }
+.body, .quote, .system, .sender, .card-title { white-space: pre-wrap; }
+a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+a:hover { text-decoration-color: #07C160; }
+mark { background: #FFF3A8; color: #222; }
+.quote, .placeholder {
+  display: block; text-align: left; border: 0; padding: 7px 10px; background: #F2F2F2;
+  white-space: pre-wrap; border-radius: 4px; max-width: 100%; overflow-wrap: anywhere;
+}
+.quote { margin-top: 7px; }
+button.quote:hover:enabled { background: #E5E5E5; }
+.placeholder { font-size: 13px; color: #666666; }
+.photo { display: block; padding: 0; border: none; background: transparent; max-width: 100%; }
+.photo img { display: block; max-width: min(300px, 100%); max-height: 300px; border-radius: 4px; }
+.caption { display: block; margin-top: 4px; text-align: right; }
+.mine .caption { color: #36592C; }
+.card { width: min(340px, 100%); }
+.mine .card { background: #FFFFFF; border-color: #E5E5E5; }
+.card-title { font-weight: 600; margin-block: 3px; }
+.card .detail, .card a { display: block; font-size: 13px; margin-block: 3px; }
+.card button.toggle { margin-top: 8px; width: 100%; }
+.card.open { width: 76%; }
+.entry { margin-top: 10px; padding-top: 8px; border-top: 1px solid #E5E5E5; }
+.empty { text-align: center; padding: 52px 0; }
+footer { justify-content: center; padding-bottom: 30px; }
+dialog {
+  border: none; background: #151515; padding: 0; width: 100%; height: 100%;
+  max-width: none; max-height: none; color: #FFFFFF;
+}
+dialog[open] { display: flex; flex-direction: column; }
+.actions { justify-content: flex-end; padding: 12px 18px; }
+.actions button { background: #292929; color: #FFFFFF; border-color: #555; }
+.actions button:hover:enabled { background: #383838; }
+#stage { flex: 1; display: flex; min-height: 0; overflow: auto; }
+#stage img { margin: auto; flex: none; max-width: 100%; max-height: 100%; object-fit: contain; }
+#stage.actual img { max-width: none; max-height: none; }
+@media (max-width: 640px) {
+  .wrap { padding-inline: 12px; }
+  header .wrap { padding-block: 10px; }
+  .heading { display: block; }
+  .tools { flex-wrap: wrap; gap: 6px; padding-block: 8px; }
+  .search { flex-basis: 100%; }
+  button, select, input { padding-inline: 6px; }
+  select { flex: 1; max-width: none; width: 0; }
+  .bubble, .card.open { max-width: 90%; padding: 8px 10px; }
+  .card.open { width: 90%; }
+  .row { margin-block: 11px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="heading"><h1>{{title}}</h1><span class="summary">{{overview}}</span></div>
+    <div class="range">{{range}}</div>
+    <div class="range" id="unavailable" role="status"></div>
+  </div>
+</header>
+<nav aria-label="消息筛选">
+  <div class="wrap tools">
+    <div class="search">
+      <input id="query" type="search" placeholder="搜索聊天记录" aria-label="搜索" autocomplete="off" spellcheck="false">
+      <span id="hits" role="status"></span>
+      <button id="prev" disabled>上一条</button>
+      <button id="next" disabled>下一条</button>
+    </div>
+    <select id="sender" aria-label="发言人"><option value="">全部发言人</option></select>
+    <select id="kind" aria-label="消息类型">
+      <option value="">全部类型</option><option value="text">文字</option>
+      <option value="image">图片</option><option value="quote">引用</option>
+      <option value="forward">合并转发</option><option value="card">卡片与文件</option>
+      <option value="system">系统消息</option>
+    </select>
+    <select id="date" aria-label="跳转日期"><option value="">跳转日期</option></select>
+    <button id="reset">重置</button>
+  </div>
+</nav>
+<main class="wrap">
+  <button id="earlier" hidden></button>
+  <div id="messages"></div>
+  <div class="empty" id="empty" hidden></div>
+  <footer hidden><button id="more"></button><button id="all">显示全部</button></footer>
+</main>
+<dialog id="lightbox" aria-label="图片查看">
+  <div class="actions"><button id="zoom">原比例</button><button id="close">关闭</button></div>
+  <div id="stage"></div>
+</dialog>
+<script id="chat-data" type="application/json">{{payload}}</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const {messages, group} = JSON.parse(byId("chat-data").textContent);
+const list = byId("messages"), query = byId("query"), sender = byId("sender");
+const kind = byId("kind"), date = byId("date"), hits = byId("hits");
+const pageSize = 200;
+const originals = new Map(), senders = new Map(), dates = new Map();
+const dayOf = row => row.time.match(/^\d{4}-\d{2}-\d{2}/)?.[0] || "";
+const timeOf = row => row.time.replace(/^(\d{4}-\d{2}-\d{2})T/, "$1 ").replace(/\+08:00$/, "");
+for (const row of messages) {
+  if (row.server_id && row.server_id !== "0") originals.set(row.server_id, row);
+  if (row.kind !== "system") senders.set(row.author, row.display_sender);
+  const day = dayOf(row);
+  if (day && !dates.has(day)) dates.set(day, row);
+}
+const showNames = group || senders.size > 2 || !messages.some(row => row.mine);
+let results = [], start = 0, rendered = 0, current = -1, keyword = "", highlight = null;
+
+function element(tag, cls = "", value = "") {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  node.textContent = value;
+  return node;
+}
+function options(select, entries) {
+  const fragment = document.createDocumentFragment();
+  for (const [value, text] of entries) {
+    const option = element("option", "", text);
+    option.value = value;
+    fragment.append(option);
+  }
+  select.append(fragment);
+}
+const labels = new Set();
+for (const [id, name] of senders) {
+  let label = name;
+  for (let i = 2; labels.has(label); i++) label = name + "（" + i + "）";
+  labels.add(label);
+  senders.set(id, label);
+}
+options(sender, senders);
+options(date, [...dates.keys()].map(day => [day, day]));
+
+function marked(parent, text) {
+  if (!highlight) {
+    parent.textContent = text;
+    return;
+  }
+  let offset = 0;
+  for (const match of text.matchAll(highlight)) {
+    if (match.index > offset) parent.append(element("span", "", text.slice(offset, match.index)));
+    parent.append(element("mark", "", match[0]));
+    offset = match.index + match[0].length;
+  }
+  if (offset < text.length) parent.append(element("span", "", text.slice(offset)));
+}
+function label(cls, text, tag = "div") {
+  const node = element(tag, cls);
+  marked(node, text);
+  return node;
+}
+function link(value) {
+  if (!/^https?:\/\/[^\s/\\?#]/i.test(value) || /[\s\x00-\x1f\x7f<>"\\]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol) || !url.hostname) return null;
+    const a = label("", value, "a");
+    a.href = url.href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  } catch { return null; }
+}
+function body(text) {
+  const node = element("div", "body");
+  let offset = 0;
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"'，。！？；、（）【】“”]+/gi)) {
+    const value = match[0].replace(/[.,;!?)\]]+$/, "");
+    const a = link(value);
+    if (!a) continue;
+    if (match.index > offset) node.append(label("", text.slice(offset, match.index), "span"));
+    node.append(a);
+    offset = match.index + value.length;
+  }
+  if (!offset) marked(node, text);
+  else if (offset < text.length) node.append(label("", text.slice(offset), "span"));
+  return node;
+}
+function quote(ref) {
+  const prefix = ref.display_sender === "引用来源未知" ? "" : "引用 ";
+  const target = originals.get(ref.svrid);
+  const block = label("quote", prefix + ref.display_sender + "：" + ref.content, target ? "button" : "div");
+  if (target) {
+    block.dataset.targetSvrid = ref.svrid;
+    block.title = "跳转到原消息";
+    block.onclick = () => locate(target);
+  }
+  return block;
+}
+
+const lightbox = byId("lightbox"), stage = byId("stage"), zoom = byId("zoom");
+zoom.onclick = () => {
+  zoom.textContent = stage.classList.toggle("actual") ? "适配窗口" : "原比例";
+};
+byId("close").onclick = () => lightbox.close();
+lightbox.onclick = event => {
+  if (event.target === stage || event.target === lightbox) lightbox.close();
+};
+lightbox.onclose = () => stage.replaceChildren();
+const unreadable = new Set();
+function picture(row) {
+  const path = row.relative_path;
+  if (!path || !/^images\/[0-9]{4,}_[a-f0-9]{12}\.(jpg|png|gif|webp)$/.test(path)) {
+    return label("placeholder", row.content);
+  }
+  const button = element("button", "photo");
+  const img = element("img");
+  img.loading = "lazy";
+  img.alt = row.content;
+  img.onerror = () => {
+    unreadable.add(path);
+    byId("unavailable").textContent = "打开网页后发现 " + unreadable.size + " 个图片文件无法显示，请检查 images 文件夹。";
+    button.replaceWith(element("div", "placeholder", "[图片无法显示]"));
+  };
+  img.src = path;
+  button.append(img, label("caption", row.content, "span"));
+  button.onclick = () => {
+    const full = element("img");
+    full.alt = row.content;
+    full.src = path;
+    stage.classList.remove("actual");
+    zoom.textContent = "原比例";
+    stage.replaceChildren(full);
+    lightbox.showModal();
+  };
+  return button;
+}
+
+function forward(card, row) {
+  const entries = row.forwarded_messages;
+  let start = "", end = "";
+  for (const item of entries) {
+    const day = dayOf(item);
+    if (day && (!start || day < start)) start = day;
+    if (day > end) end = day;
+  }
+  const range = start === end ? start : start + " 至 " + end;
+  card.append(label("card-title", row.content), element("div", "detail", "合并转发 · " + entries.length + " 条原始消息"));
+  if (range) card.append(element("div", "detail", range));
+  if (!entries.length) return;
+  const toggle = element("button", "toggle"), items = element("div");
+  card.append(toggle, items);
+  function expand(open) {
+    card.classList.toggle("open", open);
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? "收起" : "展开 " + entries.length + " 条";
+    items.hidden = !open;
+    if (!open || items.childElementCount) return;
+    for (const item of entries) {
+      const entry = element("div", "entry");
+      entry.append(label("detail", [timeOf(item), item.display_sender, item.type].filter(Boolean).join(" · ")),
+                   body(item.content));
+      if (item.reference) entry.append(quote(item.reference));
+      items.append(entry);
+    }
+  }
+  toggle.onclick = () => expand(items.hidden);
+  expand(Boolean(keyword && entries.some(matches)));
+}
+function share(card, row) {
+  card.append(label("detail", row.type));
+  if (row.content) card.append(label("card-title", row.content));
+  if (row.description) card.append(label("body", row.description));
+  if (row.source) card.append(label("detail", "来源：" + row.source));
+  const a = link(row.url);
+  if (a) card.append(a);
+}
+
+function needsStamp(row, previous) {
+  return row.time && (!previous?.time || dayOf(row) !== dayOf(previous)
+    || Date.parse(row.time) - Date.parse(previous.time) >= 300000);
+}
+function message(row, previous) {
+  const wrapper = element("div", "message");
+  if (needsStamp(row, previous)) {
+    wrapper.append(element("div", "stamp", timeOf(row).slice(0, 16)));
+  }
+  if (row.kind === "system") {
+    const notice = body(row.content);
+    notice.className = "system";
+    wrapper.append(notice);
+    return wrapper;
+  }
+  const line = element("div", row.mine ? "row mine" : "row");
+  if (showNames) line.append(element("div", "sender", senders.get(row.author)));
+  const bubble = element("div", "bubble");
+  bubble.title = timeOf(row);
+  if (row.kind === "forward" || row.kind === "card") {
+    bubble.classList.add("card");
+    if (row.kind === "forward") forward(bubble, row);
+    else share(bubble, row);
+  } else if (row.kind === "image") bubble.append(picture(row));
+  else bubble.append(body(row.content));
+  if (row.reference) bubble.append(quote(row.reference));
+  line.append(bubble);
+  wrapper.append(line);
+  return wrapper;
+}
+
+function appendUntil(limit) {
+  const fragment = document.createDocumentFragment();
+  while (rendered < results.length && rendered < limit) {
+    fragment.append(message(results[rendered], rendered === start ? null : results[rendered - 1]));
+    rendered++;
+  }
+  list.append(fragment);
+  const remaining = results.length - rendered;
+  byId("earlier").hidden = !start;
+  byId("earlier").textContent = "加载更早消息（剩余 " + start + " 条）";
+  byId("more").parentElement.hidden = !remaining && !start;
+  byId("more").hidden = !remaining;
+  byId("more").textContent = "加载更多（剩余 " + remaining + " 条）";
+}
+function renderRange(first, end) {
+  start = rendered = first;
+  list.replaceChildren();
+  appendUntil(end);
+}
+function matches(row) {
+  const fields = [row.content, row.reference?.display_sender, row.reference?.content];
+  if (row.kind === "card") fields.push(row.type, row.description, row.source, row.url);
+  if (!row.kind) fields.push(row.display_sender, row.type);
+  return fields.some(value => value && value.toLowerCase().includes(keyword))
+    || row.forwarded_messages?.some(matches);
+}
+function countHits() {
+  const position = current < 0 ? "" : (current + 1) + "/";
+  hits.textContent = keyword ? position + results.length + " 条" : "";
+  byId("prev").disabled = byId("next").disabled = !keyword || !results.length;
+}
+function filter() {
+  date.value = "";
+  keyword = query.value.trim().toLowerCase();
+  highlight = keyword ? new RegExp(keyword.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&"), "gi") : null;
+  const author = sender.value, type = kind.value;
+  results = messages.filter(row => (!author || row.author === Number(author))
+    && (!type || row.kind === type) && (!keyword || matches(row)));
+  current = -1;
+  countHits();
+  byId("empty").hidden = results.length > 0;
+  byId("empty").textContent = messages.length ? "没有符合筛选条件的消息" : "该会话暂无消息";
+  renderRange(0, pageSize);
+  window.scrollTo(0, 0);
+}
+function reset() {
+  query.value = sender.value = kind.value = "";
+  filter();
+}
+let active, timeout;
+function jump(index) {
+  if (index < 0 || index >= results.length) return;
+  if (index < start || index >= rendered) {
+    // 跳转只创建目标附近的节点，不从第一条累积到目标。
+    const page = Math.floor(index / pageSize) * pageSize;
+    renderRange(Math.max(0, page - pageSize), page + pageSize);
+  }
+  const target = list.children[index - start].querySelector(".bubble, .system");
+  active?.classList.remove("located");
+  clearTimeout(timeout);
+  active = target;
+  active.classList.add("located");
+  timeout = setTimeout(() => target.classList.remove("located"), 1800);
+  const top = target.getBoundingClientRect().top + window.scrollY;
+  const bar = document.querySelector("nav").offsetHeight;
+  const margin = Math.max(bar + 14, (window.innerHeight - target.offsetHeight + bar) / 2);
+  window.scrollTo({top: top - margin, behavior: "smooth"});
+  if (keyword) {
+    current = index;
+    countHits();
+  }
+}
+function locate(row) {
+  if (!results.includes(row)) reset();
+  jump(results.indexOf(row));
+}
+function step(direction) {
+  if (!keyword || !results.length) return;
+  const from = current === -1 && direction < 0 ? 0 : current;
+  jump((from + direction + results.length) % results.length);
+}
+query.oninput = sender.onchange = kind.onchange = filter;
+query.onkeydown = event => {
+  if (event.key === "Enter" && !event.isComposing) step(event.shiftKey ? -1 : 1);
+};
+date.onchange = () => {
+  const day = date.value;
+  if (day) locate(results.find(row => dayOf(row) === day) || dates.get(day));
+  date.value = day;
+};
+byId("next").onclick = () => step(1);
+byId("prev").onclick = () => step(-1);
+byId("reset").onclick = reset;
+byId("earlier").onclick = () => {
+  const first = Math.max(0, start - pageSize);
+  const anchor = list.firstElementChild;
+  const top = anchor.getBoundingClientRect().top;
+  const fragment = document.createDocumentFragment();
+  for (let i = first; i < start; i++) {
+    fragment.append(message(results[i], i === first ? null : results[i - 1]));
+  }
+  if (!needsStamp(results[start], results[start - 1])) anchor.querySelector(".stamp")?.remove();
+  list.prepend(fragment);
+  start = first;
+  appendUntil(rendered);
+  window.scrollBy(0, anchor.getBoundingClientRect().top - top);
+};
+byId("more").onclick = () => appendUntil(rendered + pageSize);
+byId("all").onclick = () => {
+  if (start) renderRange(0, results.length);
+  else appendUntil(results.length);
+};
+filter();
+</script>
+</body>
+</html>

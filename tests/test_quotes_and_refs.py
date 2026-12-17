@@ -43,6 +43,7 @@ def test_card_fields_group_filter_and_missing_original():
     }
     assert item["reference"] == {
         "sender": "引用来源未知", "display_sender": "引用来源未知", "sender_username": "",
+        "sender_role": "unknown",
         "type": "1", "svrid": "91", "content": "原文", "source_status": "unknown",
     }
     missing = reply(title="", fromusr=GROUP)

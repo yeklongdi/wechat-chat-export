@@ -201,8 +201,9 @@ def test_summary_states(tmp_path, state, missing_sender, missing_reference):
     assert report["unresolved_sender_count"] == int(missing_sender)
     assert report["unresolved_reference_count"] == int(missing_reference)
     assert report["media_files_exported"] is False
+    assert report["html_exported"] is False
     assert set(report) == {"status", "completeness", "wechat_version", "timezone", "range_start_inclusive",
                            "range_end_exclusive", "message_count", "forwarded_message_count", "forwarded_type_counts",
                            "unresolved_sender_count", "unresolved_reference_count", "media_files_exported",
-                           "media_summary", "text_sha256", "json_sha256", "text_bytes", "json_bytes"}
+                           "media_summary", "text_sha256", "json_sha256", "text_bytes", "json_bytes", "html_exported"}
 

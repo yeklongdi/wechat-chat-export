@@ -6,6 +6,18 @@
 
 模块位于 `scripts/vendor/`。不要改用不明镜像或自动下载旧二进制来替换读取模块。
 
+## 升级与自检
+
+从 Git 安装的用户先进入 **已安装的 Skill 目录**，执行 `git remote get-url origin`、`git branch --show-current`、`git status --short`。确认来源为 `yeklongdi/wechat-chat-export`、当前分支为 `main` 且没有本地改动后再执行以下命令。若来源不同、存在改动或无法快进，请先保留原目录，另选位置安装并核对差异。下载压缩包安装的用户也可采用这种方式。更新后重新打开 AI 客户端会话。
+
+```powershell
+git pull --ff-only origin main
+./scripts/setup.ps1 -WithTests
+& "$env:LOCALAPPDATA\wechat-chat-export\venv\Scripts\python.exe" -B scripts/check_env.py
+```
+
+只查本地版本可运行 `python -B scripts/check_env.py --version`。自检不联网，不读取微信，也不判断远端是否有新版。自定义环境请使用初始化时输出的 Python。自检结果中 `offline_html_ready` 表示现有 JSON 转网页所需的文件及 Python 已就绪，`export_environment_ready` 表示直接导出所需的平台、文件、Python 和模块检查通过。后者为假时退出码为 1，请按 `hints` 排查。通过自检不能确认微信版本兼容或登录状态。
+
 ## 选择群聊或好友
 
 ```powershell
@@ -40,6 +52,31 @@
 - `--output-root PATH`：在该目录下创建带时间和随机后缀的新目录，避免覆盖旧结果。默认是用户目录下的 `Documents/WeChat Exports`。
 
 先验证参数，再读取任何本地微信内容。`--end` 不能单独使用，也不能与 `--minutes` 混用。
+
+## 离线 HTML 查看器
+
+导出时传 `--html`，每个会话在原私有目录内多生成一份 `聊天记录.html`，命令返回对应的 `html_file`。省略时仍只生成原来的三份文件。可同时请求普通图片，和 `--list-chats` 同用会在读取前退出，退出码为 2。
+
+```powershell
+& $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60 --html
+& $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60 --include-images --html
+```
+
+已有记录可在 Skill 根目录单独转换，目录输入会自动查找 `聊天记录.json`。该入口只需 Python 3.11+ 标准库和 Skill 自带文件，无需初始化实时导出环境，不读取微信进程或数据库，不访问网络。
+
+```powershell
+python -B scripts/render_html.py 'D:\导出\项目讨论群'
+python -B scripts/render_html.py 'D:\导出\项目讨论群\聊天记录.json' --output 'D:\导出\项目讨论群\阅读.html'
+python -B scripts/render_html.py 'D:\导出\项目讨论群' --overwrite
+```
+
+默认写到 JSON 同目录，已有同名文件会被保留。仅在确认要替换目标文件时加 `--overwrite`。指定其他输出目录时，请选择已有的私有目录，将对应的 `images/` 一并放在该目录后再生成。脚本不复制图片，也不更改目录权限。成功时 stdout 输出 `status=complete`、`html_file`、`message_count`、`html_bytes`、`html_sha256`。失败时 stderr 输出 `status=failed` 与 `error_code`，参数错误退出码 2，目标已存在或转换失败退出码 1。
+
+双击 HTML 即可使用。默认显示前 200 条。远距离跳转后只渲染目标附近至多 400 条，可向前或向后加载，也可显示全部。输入关键词后用回车或 Shift+回车在命中消息间跳转。可按发言人、类型筛选，按日期定位。同页有原消息时可点击引用跳回原文，目标被筛选隐藏时会重置条件。点图片可切换原比例与适配窗口，按 Esc 关闭。
+
+顶部的原导出状态仅反映当时的记录。生成网页时会单独统计图片可用情况，之后若移动或删除图片，浏览器加载到对应消息时会提示文件无法显示。请将网页和同目录的 `images/` 一起移动。若生成时图片已缺失，请补齐图片后重新生成网页。
+
+网页内嵌数据、样式和脚本，使用严格 CSP，不加载外部资源。只显示符合导出命名规则且通过本地路径检查的图片，缺失或不安全的图片显示占位文字。外部链接只允许 HTTP 和 HTTPS，需主动点击才打开。聊天内容与链接均来自原记录，请自行判断可信度，按明文资料保管网页和图片。
 
 ## 普通图片归档（试用）
 
@@ -87,6 +124,8 @@
 
 ## 引用格式与核验
 
+v3.1 的普通消息以 `sender_role` 标明本人（`self`）、联系人（`contact`）、系统事件（`system`）或未知（`unknown`）。同名联系人及名称为“我”“系统”的联系人显示账号以便区分。转换旧 JSON 时，缺少身份依据的“我”“系统”保留提示，不会自动归为本人或系统事件。
+
 普通引用与合并转发中的引用共用两行排版。第一行是回复，下一行以两个空格缩进，原文续行以四个空格缩进。
 
 ```text
@@ -120,15 +159,16 @@ JSON 的 `sender`、`sender_username` 和 `display_sender` 分别保留原显示
 | `partial` | 有消息，但存在未确认发送方或引用，或请求的图片缺失、失败。 |
 | `complete` | 有消息且以上四项均为零。仅取得缩略图、未要求归档图片、跳过转发内嵌图片和其他媒体均不单独降级。 |
 
-报告只含状态、微信版本、时区、起止时间（含起点、不含终点）、消息及展开条数、展开类型分布、未确认发送方与引用数、媒体统计、TXT 和 JSON 的字节数与 SHA-256。不写正文、会话名、姓名、账号或绝对路径。命令返回 JSON 为便于交付另含会话及文件路径，不宜直接用于反馈。多会话时 `exports` 内分列结果，顶层按总消息和缺失数判定完成度。
+报告只含状态、微信版本、时区、起止时间（含起点、不含终点）、消息及展开条数、展开类型分布、未确认发送方与引用数、媒体统计和导出文件的字节数与 SHA-256。不写正文、会话名、姓名、账号或绝对路径。命令返回 JSON 为便于交付另含会话及文件路径，不宜直接用于反馈。多会话时 `exports` 内分列结果，顶层按总消息和缺失数判定完成度。
 
+- `html_exported` 表示当次实时导出是否生成网页。为真时回读网页，核对 CSP、内嵌数据和页面内容，并记录 `html_bytes` 与 `html_sha256`。事后运行 `render_html.py` 不改写 `验证报告.json`。
 - `media_files_exported` 表示是否实际写出过图片。`media_summary.images_requested` 是开关状态，`images_total` 是普通图片消息数，关闭归档时也统计。
 - `images_original_exported`、`images_thumbnail_exported`、`images_missing`、`images_failed` 按消息计数。前两项之和减去 `images_deduplicated` 是本次实际保存的图片文件数。
 - `forwarded_images_skipped` 统计转发明细里的图片。`other_media_not_exported` 统计普通消息和转发明细中未导出的语音、视频、表情及文件。
 
 ## 阶段诊断
 
-未安装或客户端拒绝执行时先看 [README 分流表](../README.md#卡在哪一步)。退出码 2 时检查账号、会话选择或图片参数冲突，退出码 1 表示其他失败。失败时 stderr 输出单条 JSON，包含 `status=failed`、`stage`、`error_code`、`reason`、`hint` 和 `wechat_version`。
+未安装或客户端拒绝执行时先看 [README 分流表](../README.md#卡在哪一步)。实时导出退出码 2 时检查账号、会话选择或图片、网页参数冲突，退出码 1 表示其他失败。失败时 stderr 输出单条 JSON，包含 `status=failed`、`stage`、`error_code`、`reason`、`hint` 和 `wechat_version`。
 
 | stage | error_code | 处理方式 |
 |---|---|---|

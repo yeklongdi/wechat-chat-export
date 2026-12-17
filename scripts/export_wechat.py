@@ -23,6 +23,8 @@ import uuid
 import xml.etree.ElementTree as ET
 
 import image_export
+import render_html
+from check_env import VERSION
 from chat_catalog import (
     ChatSelectionError, accumulate_stats, build_catalog, display_name, message_table, message_tables,
     public_chat, read_contacts, read_session_metadata, resolve_chats, search_chats, shard_usernames,
@@ -246,6 +248,7 @@ def resolve_quote_reference(card: dict, own_username: str, contacts: dict,
         sender = sender or UNKNOWN_REFERENCE
     kind = str(card.get("quoted_type", 0))
     return {"sender": sender, "sender_username": username, "display_sender": sender,
+            "sender_role": ("self" if username == own_username else "contact") if username else "unknown",
             "source_status": status, "svrid": svrid, "type": kind,
             "content": reference_content(kind, card.get("quoted_content", ""))}
 
@@ -270,7 +273,7 @@ def disambiguate_senders(messages: list[dict]) -> None:
     for entry in _entries(messages):
         for person in (entry, entry.get("reference", {})):
             name, username = person.get("sender"), person.get("sender_username")
-            if username and name and name not in {"我", "系统", UNKNOWN_REFERENCE}:
+            if username and name and person.get("sender_role") not in {"self", "system"}:
                 names[name].add(username)
     duplicates = {name for name, users in names.items() if len(users) > 1}
     for entry in _entries(messages):
@@ -279,15 +282,19 @@ def disambiguate_senders(messages: list[dict]) -> None:
                 continue
             name, username = person["sender"], person.get("sender_username")
             person["display_sender"] = name
-            if name in duplicates:
+            if person.get("sender_role") in {"self", "system"}:
+                continue
+            if name in duplicates or name in {"我", "系统", UNKNOWN_REFERENCE}:
                 if username:
                     person["display_sender"] = f"{name} ({username})"
                 elif person.get("source_status") == "displayname_only":
                     person["source_status"] = "ambiguous_displayname"
+                    if name in {"我", "系统"}:
+                        person["display_sender"] = f"{name}（身份未确认）"
 
 
 def _is_unresolved_sender(item: dict) -> bool:
-    return item.get("sender") != "系统" and "sender_username" in item and not item["sender_username"]
+    return item.get("sender_role") != "system" and "sender_username" in item and not item["sender_username"]
 
 
 def unresolved_reference_count(messages: list[dict]) -> int:
@@ -387,11 +394,13 @@ def format_message(row: dict, own_username: str, source: str, contacts: dict | N
     kind = message.normalize_type(str(row["local_type"]))
     decoded = message.decode_message_content(row.get("message_content"))
     sender = row.get("sender_username") or ""
-    display = "我" if sender == own_username else display_name(sender, contacts or {}) if sender else "未解析的发送方"
+    role = ("self" if sender == own_username else "contact") if sender else "unknown"
+    display = "我" if role == "self" else display_name(sender, contacts or {}) if sender else "未解析的发送方"
     item = {
         "timestamp": int(row["create_time"]),
         "time": datetime.fromtimestamp(int(row["create_time"]), SHANGHAI).isoformat(),
         "sender": display,
+        "sender_role": role,
         "sender_username": sender,
         "sender_local_id": row.get("real_sender_id"),
         "type": message.MSG_TYPES.get(kind, "其他"),
@@ -423,6 +432,7 @@ def format_message(row: dict, own_username: str, source: str, contacts: dict | N
         item["content"] = system["text"]
         item["type"] = system["label"]
         item["sender"] = "系统"
+        item["sender_role"] = "system"
     item = expand_forwarded_message(item)
     # 解析后的正文已保留；XML 中的媒体访问材料不写进阅读文件。
     raw_source = item.pop("source_content", None)
@@ -533,7 +543,7 @@ def _report_time(value):
         return ""
 
 
-def validate_exports(txt_path: Path, json_path: Path) -> dict:
+def validate_exports(txt_path: Path, json_path: Path, html_path: Path | None = None) -> dict:
     """从最终文件回读核对正文、引用、计数，并记录文件摘要。"""
     data = json.loads(json_path.read_text(encoding="utf-8"))
     text = txt_path.read_text(encoding="utf-8")
@@ -566,9 +576,12 @@ def validate_exports(txt_path: Path, json_path: Path) -> dict:
                 raise ValueError("JSON 缺少引用来源或正文")
             if ref and "display_sender" in ref:
                 expected = ref["sender"]
-                if ref["display_sender"] != expected and (
-                    not ref.get("sender_username") or ref["display_sender"] != f"{expected} ({ref['sender_username']})"
-                ):
+                labels = {expected}
+                if ref.get("sender_username"):
+                    labels.add(f"{expected} ({ref['sender_username']})")
+                elif ref.get("source_status") == "ambiguous_displayname" and expected in {"我", "系统"}:
+                    labels.add(f"{expected}（身份未确认）")
+                if ref["display_sender"] not in labels:
                     raise ValueError("JSON 引用来源与显示名不一致")
             # 顺序匹配整条消息，避免同一段文字出现在别处时掩盖缺失或错配。
             block = _entry_text(entry) + "\n"
@@ -606,7 +619,17 @@ def validate_exports(txt_path: Path, json_path: Path) -> dict:
         "json_sha256": hashlib.sha256(json_path.read_bytes()).hexdigest(),
         "text_bytes": txt_path.stat().st_size, "json_bytes": json_path.stat().st_size,
         "media_files_exported": bool(verified), "media_summary": media,
+        "html_exported": html_path is not None,
     }
+    if html_path is not None:
+        try:
+            document = html_path.read_bytes()
+        except OSError as exc:
+            raise ValueError("HTML 文件缺失或无法读取") from exc
+        # 按同一份 JSON 重建并逐字节比对，连同 CSP、完整负载和查看器脚本一起核验。
+        if not document or document != render_html.render_html_document(data, base_dir=html_path.parent).encode("utf-8"):
+            raise ValueError("HTML 文件为空或与导出内容不一致")
+        report.update(html_bytes=len(document), html_sha256=hashlib.sha256(document).hexdigest())
     (txt_path.parent / "验证报告.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
 
@@ -773,7 +796,7 @@ def deduplicate_messages(output: list[dict]) -> list[dict]:
 
 def save_chat(chat: dict, output: list[dict], shard_report: list[dict], since: int,
               until: int, output_root: Path, contacts_available: bool, *, image_account=None,
-              wechat_version=None) -> dict:
+              wechat_version=None, include_html: bool = False) -> dict:
     unique = deduplicate_messages(output)
     disambiguate_senders(unique)
     metadata = {
@@ -803,10 +826,12 @@ def save_chat(chat: dict, output: list[dict], shard_report: list[dict], since: i
     folder = output_root / (label + "_" + stamp + "_" + uuid.uuid4().hex[:6])
     with export_stage("output_write", "write_failed", "聊天文件写入失败", "检查目录权限及可用空间"):
         txt_path, json_path = write_exports(folder, metadata, unique, image_account=image_account)
+        html_path = render_html.write_html_export(json_path) if include_html else None
     with export_stage("output_validate", "validation_failed", "导出文件回读核验失败", "不要将本次文件作为完整结果交付"):
-        report = validate_exports(txt_path, json_path)
+        report = validate_exports(txt_path, json_path, html_path)
     return {**report, "status": "complete", "chat": chat["name"], "chat_username": chat["username"],
             "messages": len(unique), "expanded_messages": len(expanded), "range_start": metadata["range_start_inclusive"],
+            **({"html_file": str(html_path)} if html_path is not None else {}),
             "text_file": str(txt_path), "json_file": str(json_path), "validation_file": str(folder / "验证报告.json")}
 
 
@@ -888,12 +913,14 @@ def _read_messages(account: LocalAccount, selected: list[dict], contacts: dict, 
 
 def export(since: int, until: int, output_root: Path, db_dir: Path | None = None,
            chats: list[str] | None = None, list_only: bool = False, search: str = "",
-           include_images: bool = False, wechat_version=None) -> dict:
+           include_images: bool = False, wechat_version=None, include_html: bool = False) -> dict:
     selectors = chats if chats is not None else [TARGET]
     if not selectors or any(not selector.strip() for selector in selectors):
         raise ValueError("会话名称或 ID 不能为空")
     if include_images and list_only:
         raise ValueError("列出会话不能同时归档图片")
+    if include_html and list_only:
+        raise ValueError(HTML_LIST_CONFLICT)
     reader = LocalAccount(db_dir)
     if include_images:
         reader.include_images = True
@@ -913,7 +940,7 @@ def export(since: int, until: int, output_root: Path, db_dir: Path | None = None
             output, reports = _read_messages(account, selected, contacts, since, until, include_images)
         results = [save_chat(chat, output[chat["username"]], reports[chat["username"]], since, until,
                              output_root, account.contact_file.is_file(), image_account=account if include_images else None,
-                             wechat_version=wechat_version) for chat in selected]
+                             wechat_version=wechat_version, include_html=include_html) for chat in selected]
     result = results[0] if len(results) == 1 else {
         "status": "complete", "chat_count": len(results),
         "messages": sum(item["messages"] for item in results), "exports": results,
@@ -939,6 +966,7 @@ def parse_datetime(value: str) -> datetime:
 
 
 IMAGE_LIST_CONFLICT = "--include-images 与 --list-chats 互斥"
+HTML_LIST_CONFLICT = "--html 与 --list-chats 互斥"
 
 
 class _CLIParser(argparse.ArgumentParser):
@@ -946,11 +974,14 @@ class _CLIParser(argparse.ArgumentParser):
         # argparse 的原始消息可能包含用户传入的名称或路径。
         if message == IMAGE_LIST_CONFLICT:
             raise ExportError("arg_validate", "invalid_arguments", IMAGE_LIST_CONFLICT, "确认会话 ID 后再归档图片")
+        if message == HTML_LIST_CONFLICT:
+            raise ExportError("arg_validate", "invalid_arguments", HTML_LIST_CONFLICT, "确认会话 ID 后再导出网页")
         raise ExportError("arg_validate", "invalid_arguments", "参数无效或冲突", "请用 --help 核对会话参数和时间范围")
 
 
 def parse_args(argv=None, *, structured=False):
     parser = (_CLIParser if structured else argparse.ArgumentParser)(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--chat", action="append", help="准确群名、好友备注/昵称或会话 ID；可重复指定")
     selection.add_argument("--list-chats", nargs="?", const="", metavar="关键字", help="仅列出本机会话；可按关键字搜索，不读取正文")
@@ -962,7 +993,10 @@ def parse_args(argv=None, *, structured=False):
     parser.add_argument("--output-root", type=Path, default=Path.home() / "Documents" / "WeChat Exports")
     parser.add_argument("--db-dir", type=Path, help="明确指定本人账号的 db_storage 目录")
     parser.add_argument("--include-images", action="store_true", help="试做普通图片归档，优先原图，缩略图兜底")
+    parser.add_argument("--html", action="store_true", help="同时生成离线查看器 聊天记录.html")
     args = parser.parse_args(argv)
+    if args.list_chats is not None and args.html:
+        parser.error(HTML_LIST_CONFLICT)
     if args.list_chats is not None and args.include_images:
         parser.error(IMAGE_LIST_CONFLICT)
     if args.minutes is not None and args.minutes <= 0:
@@ -990,7 +1024,7 @@ def main(argv=None) -> int:
             output_root = args.output_root.expanduser().resolve()
         export(since, until, output_root, args.db_dir,
                args.chat, args.list_chats is not None, args.list_chats or "", args.include_images,
-               detect_wechat_version())
+               detect_wechat_version(), args.html)
     except ChatSelectionError as exc:
         print(json.dumps({"status": "needs_selection", "stage": "chat_select", "error_code": "chat_selection_required",
                           "reason": str(exc), "query": exc.selector, "candidates": exc.candidates,
@@ -1004,7 +1038,7 @@ def main(argv=None) -> int:
         if isinstance(error, AccountSelectionError):
             result.update(status="needs_account_selection", candidates=error.candidates)
         print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
-        if error.stage == "arg_validate" and error.reason == IMAGE_LIST_CONFLICT:
+        if error.stage == "arg_validate" and error.reason in (IMAGE_LIST_CONFLICT, HTML_LIST_CONFLICT):
             return 2
         return 2 if isinstance(error, AccountSelectionError) else 1
     return 0
