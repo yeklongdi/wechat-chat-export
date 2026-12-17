@@ -13,6 +13,8 @@ description: 在 Windows 微信 4.x 本机按群名、好友备注或会话 ID �
 
 ## 已有记录转网页
 
+v3.1.1 可直接用旧版 JSON 重新生成网页，修正通话、名片和位置的 XML 显示。保留原 JSON 和 TXT。旧网页已存在时可用 `--output` 另存新版。不要根据通话内部编号猜测语音或视频类型，通话记录仅含状态或时长。
+
 用户只要求把已有导出转为网页时，直接在 Skill 根目录运行 `python -B scripts/render_html.py 'D:\导出\测试群'`。也可传入 `聊天记录.json` 路径，用 `--output` 指定 HTML 文件。只需 Python 3.11+ 标准库，不运行实时导出流程，不接触微信或网络。默认拒绝覆盖，用户明确要求替换时再传 `--overwrite`。
 
 返回 `status=complete` 时交付 `html_file`、条数和摘要。独立转换不修改原验证报告。网页采用严格 CSP，无外部资源依赖，主动点击 HTTP 或 HTTPS 链接才会打开外部网页。HTML 含聊天明文，保留同级 `images/` 以显示已归档的普通图片。

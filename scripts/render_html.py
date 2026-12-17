@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from export_paths import IMAGE_PATH, safe_path
+from message_display import readable
 
 TEMPLATE = Path(__file__).with_name("viewer.html")
 CSP = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">"""
@@ -83,6 +84,11 @@ def _entry(item: dict, base_dir: Path | None, *, forwarded=False) -> dict:
     _object(item)
     row = {key: _text(item.get(key)) for key in ("time", "type", "sender", "display_sender", "content")}
     row["display_sender"] = row["display_sender"] or row["sender"] or "未记录的发送方"
+    code = _text(item.get("local_type"))
+    if forwarded and row["type"] not in ("文本", "文字"):
+        row["content"] = re.sub(r"^\[[^]\n]+\]\s*(?=<(?:msg|voipmsg|location|sysmsg|\?xml)\b)", "", row["content"])
+    if not item.get("app_message") and ("reference" not in item or code in ("42", "48", "50")):
+        row["content"] = readable(row["content"], code, row["type"])
     if not row["time"] and isinstance(item.get("timestamp"), int):
         row["time"] = datetime.fromtimestamp(item["timestamp"], SHANGHAI).isoformat()
     if "reference" in item:
@@ -93,7 +99,7 @@ def _entry(item: dict, base_dir: Path | None, *, forwarded=False) -> dict:
         elif not ref.get("sender_role") and name in ("我", "系统"):
             name += "（身份未确认）"
         row["reference"] = {"display_sender": name, "svrid": _text(ref.get("svrid")),
-                            "content": _text(ref.get("content")) or "[原消息内容缺失]"}
+                            "content": readable(_text(ref.get("content")), _text(ref.get("type"))) or "[原消息内容缺失]"}
     if forwarded:
         return row
 
@@ -107,6 +113,8 @@ def _entry(item: dict, base_dir: Path | None, *, forwarded=False) -> dict:
         row["display_sender"] += "（旧记录，身份未确认）"
     if system:
         row["kind"] = "system"
+    elif code == "50" or row["type"] in ("通话", "语音通话", "视频通话", "通话记录"):
+        row["kind"] = "call"
     elif "forwarded_messages" in item or card.get("kind") == "chat_history":
         records = _messages(item.get("forwarded_messages", []))
         row.update(kind="forward", content=_text(card.get("title")) or "聊天记录",

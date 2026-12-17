@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 
 import image_export
 import render_html
+from message_display import readable
 from check_env import VERSION
 from chat_catalog import (
     ChatSelectionError, accumulate_stats, build_catalog, display_name, message_table, message_tables,
@@ -213,6 +214,8 @@ MISSING_CONTENT = "[原消息内容缺失]"
 
 
 def reference_content(kind: str, content: str, description: str = "") -> str:
+    if kind in {"42", "48", "50", "10000", "10002"}:
+        return readable(content or description, kind) or MISSING_CONTENT
     if kind in {"3", "34", "43", "47"}:
         return f"[{message.MSG_TYPES[kind]}]"
     if not content.strip():
@@ -220,7 +223,7 @@ def reference_content(kind: str, content: str, description: str = "") -> str:
     if kind == "49":
         card = appmsg.parse_app_message(content, kind)
         return (card["title"] if card["kind"] == "quote" else card["summary"]) or MISSING_CONTENT
-    if kind in {"", "0", "1", "10000", "10002"}:
+    if kind in {"", "0", "1"}:
         return content
     return description or f"[{message.MSG_TYPES.get(kind, '引用消息')}]"
 
@@ -258,7 +261,7 @@ def _attach_reference(item: dict, own_username: str, contacts: dict, originals: 
     ref = resolve_quote_reference(card, own_username, contacts, originals)
     item["reference"] = ref
     # 原始媒体和嵌套卡片 XML 可能含传输材料，只保留可读内容。
-    if ref["type"] not in {"0", "1", "10000", "10002"}:
+    if ref["type"] not in {"0", "1"}:
         card["quoted_content"] = ref["content"]
 
 
@@ -333,12 +336,16 @@ def parse_forwarded_records(payload: str) -> list[dict]:
         title = node.findtext("datatitle", "")
         description = node.findtext("datadesc", "")
         label = labels.get(kind, "其他")
+        if kind != "1":
+            description = readable(description, label=label)
+            title = readable(title, label=label)
         if kind == "1":
             content = description or title
         elif kind == "8":
             content = "[文件] " + (title or description or "文件名未记录")
         else:
-            content = f"[{label}]" + (" " + (description or title) if description or title else "")
+            value = description or title
+            content = value if value.startswith("[") else f"[{label}] {value}".rstrip()
         item = {
             "index": index,
             "sender": node.findtext("sourcename", "") or "未记录的发送方",
@@ -364,6 +371,8 @@ def parse_forwarded_records(payload: str) -> list[dict]:
             ref_type = reference.findtext("type", "").strip()
             ref_content = reference.findtext("content", "")
             ref_display = reference.findtext("referdesc", "")
+            if ref_display:
+                ref_display = readable(ref_display, ref_type)
             name = personal_username(reference.findtext("displayname", ""))
             item["reference"] = {
                 "sender": name or UNKNOWN_REFERENCE, "display_sender": name or UNKNOWN_REFERENCE,
@@ -429,10 +438,14 @@ def format_message(row: dict, own_username: str, source: str, contacts: dict | N
     elif kind in {"10000", "10002"}:
         system = message.parse_system_message(decoded, default_event="recall" if kind == "10002" else "")
         item["source_xml_sha256"] = hashlib.sha256(decoded.encode("utf-8")).hexdigest()
-        item["content"] = system["text"]
+        item["content"] = readable(system["text"], kind)
         item["type"] = system["label"]
         item["sender"] = "系统"
         item["sender_role"] = "system"
+    elif kind != "1":
+        item["content"] = readable(decoded, kind, item["type"])
+        if item["content"] != decoded:
+            item["source_xml_sha256"] = hashlib.sha256(decoded.encode("utf-8")).hexdigest()
     item = expand_forwarded_message(item)
     # 解析后的正文已保留；XML 中的媒体访问材料不写进阅读文件。
     raw_source = item.pop("source_content", None)

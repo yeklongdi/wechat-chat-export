@@ -272,6 +272,71 @@ def test_old_names_and_missing_archive(tmp_path):
     assert "原导出完整" in doc and "缺少 1 张已归档图片" in doc
 
 
+CALL = ('<voipmsg type="VoIPBubbleMsg"><VoIPBubbleMsg><msg><![CDATA[通话时长 01:03]]></msg>'
+        '<room_type>1</room_type><identity>PRIVATE_SENTINEL</identity><duration>0</duration>'
+        '</VoIPBubbleMsg></voipmsg>')
+
+
+@pytest.mark.parametrize("code,raw,expected", [
+    (50, CALL, "[通话] 通话时长 01:03"),
+    (50, CALL.replace("通话时长 01:03", "对方已拒绝"), "[通话] 对方已拒绝"),
+    (50, html.escape(CALL), "[通话] 通话时长 01:03"),
+    (50, "未接听", "未接听"),
+    (50, "<voipmsg><broken>PRIVATE_SENTINEL", "[通话记录]"),
+    (50, "<voipmsg><roomid>PRIVATE_SENTINEL</roomid></voipmsg>", "[通话记录]"),
+    (42, '<msg nickname="小林" username="PRIVATE_SENTINEL"/>', "[名片] 小林"),
+    (48, '<msg><location label="西门" poiname="公园" x="PRIVATE_SENTINEL"/></msg>', "[位置] 公园 西门"),
+    (10000, '<sysmsg><title>小林拍了拍你</title></sysmsg>', "小林拍了拍你"),
+    (10000, '<sysmsg><title>群公告已更新</title></sysmsg>', "群公告已更新"),
+    (10000, '<sysmsg><content>邀请你加入群聊</content></sysmsg>', "邀请你加入群聊"),
+    (10000, '<sysmsg><extra>PRIVATE_SENTINEL</extra></sysmsg>', "[系统消息]"),
+    (888, '<custom data="PRIVATE_SENTINEL"/>', "[其他消息]"),
+    (1, "<msg>用户主动发送的代码</msg>", "<msg>用户主动发送的代码</msg>"),
+])
+def test_structured_new_and_legacy(tmp_path, code, raw, expected):
+    msg = exporter.format_message(dict(local_type=code, local_id=1, server_id=2, create_time=3,
+                                       sender_username="owner", message_content=raw), "owner", "fixture")
+    assert msg["content"] == expected
+    result = exporter.save_chat(dict(name=TITLE, username=GROUP, type="group"), [msg], [], 0, 10,
+                                tmp_path, True, include_html=True)
+    for key in ("text_file", "json_file", "html_file"):
+        output = Path(result[key]).read_text(encoding="utf-8")
+        assert "PRIVATE_SENTINEL" not in output
+        if key == "html_file":
+            assert payload(output)[0]["content"] == expected
+        else:
+            assert expected in output
+    old = data(dict(local_type=str(code), type=msg["type"], content=raw))
+    assert payload(viewer.render_html_document(old))[0]["content"] == expected
+
+
+def test_new_forward_and_quote_calls():
+    from test_quotes_and_refs import reply
+    quoted = reply(type=50, content=CALL)
+    assert quoted["reference"]["content"] == "[通话] 通话时长 01:03"
+    assert "PRIVATE_SENTINEL" not in str(quoted)
+    entry = f'<dataitem datatype="99"><datadesc>{html.escape(CALL)}</datadesc></dataitem>'
+    records = f'<recordinfo><datalist count="1">{entry}</datalist></recordinfo>'
+    outer = f"<msg><recorditem>{html.escape(records)}</recorditem></msg>"
+    assert exporter.parse_forwarded_records(outer)[0]["content"] == "[通话] 通话时长 01:03"
+
+
+def test_legacy_json_cli_and_embedded_calls(tmp_path):
+    old = data(dict(type="通话", content=CALL), dict(content="回复", reference=dict(type=50, content=CALL)),
+               dict(forwarded_messages=[dict(type="其他", content="[其他] " + CALL)]))
+    source = tmp_path / "聊天记录.json"
+    original = json.dumps(old).encode()
+    source.write_bytes(original)
+    assert cli(source).returncode == 0
+    assert source.read_bytes() == original
+    page = source.with_suffix(".html").read_text(encoding="utf-8")
+    assert "PRIVATE_SENTINEL" not in page
+    call, reply, forward = payload(page)
+    assert call["kind"] == "call"
+    assert (call["content"] == reply["reference"]["content"] == forward["forwarded_messages"][0]["content"]
+            == exporter.reference_content("50", CALL) == "[通话] 通话时长 01:03")
+
+
 def test_browser(tmp_path):
     """有 Node、Playwright 与本机 Chrome 时，用真正的 file:// 页面验证 JS 和布局。"""
     if not shutil.which("node") or subprocess.run(
@@ -315,6 +380,8 @@ def test_browser(tmp_path):
     record["metadata"].update(unresolved_sender_count=0, unresolved_reference_count=1)
     (tmp_path / "sample.html").write_text(viewer.render_html_document(record, base_dir=tmp_path), encoding="utf-8")
     (tmp_path / "empty.html").write_text(viewer.render_html_document(data()), encoding="utf-8")
+    calls = data(dict(type="通话", content=CALL), dict(type="文本", content="其他消息"))
+    (tmp_path / "calls.html").write_text(viewer.render_html_document(calls), encoding="utf-8")
     moved = data(image("images/0020_123456789abc.jpg"))
     (tmp_path / "moved.html").write_text(viewer.render_html_document(moved), encoding="utf-8")
     names = reserved_names()

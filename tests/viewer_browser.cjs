@@ -106,6 +106,10 @@ async function check(browser) {
   assert.equal(await count("footer:visible"), 0);
   await open("empty.html");
   assert.equal(await text("#empty"), "该会话暂无消息");
+  await open("calls.html");
+  await page.selectOption("#kind", "call");
+  assert.equal(await count(".message"), 1);
+  assert.equal(await text(".bubble"), "[通话] 通话时长 01:03");
   await open("moved.html");
   await page.waitForSelector("#unavailable:not(:empty)");
   assert.match(await text("#unavailable"), /1 个图片文件无法显示/);
