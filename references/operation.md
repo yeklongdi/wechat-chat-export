@@ -168,7 +168,7 @@ JSON 的 `sender`、`sender_username` 和 `display_sender` 分别保留原显示
 
 ## 阶段诊断
 
-未安装或客户端拒绝执行时先看 [README 分流表](../README.md#卡在哪一步)。实时导出退出码 2 时检查账号、会话选择或图片、网页参数冲突，退出码 1 表示其他失败。失败时 stderr 输出单条 JSON，包含 `status=failed`、`stage`、`error_code`、`reason`、`hint` 和 `wechat_version`。
+未安装或客户端拒绝执行时先看 [使用指南](getting-started.md#卡在哪一步)。实时导出退出码 2 时检查账号、会话选择或图片、网页参数冲突，退出码 1 表示其他失败。失败时 stderr 输出单条 JSON，包含 `status=failed`、`stage`、`error_code`、`reason`、`hint` 和 `wechat_version`。
 
 | stage | error_code | 处理方式 |
 |---|---|---|
