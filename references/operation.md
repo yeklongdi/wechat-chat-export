@@ -16,7 +16,7 @@ git pull --ff-only origin main
 & "$env:LOCALAPPDATA\wechat-chat-export\venv\Scripts\python.exe" -B scripts/check_env.py
 ```
 
-只查本地版本可运行 `python -B scripts/check_env.py --version`（当前为 `4.3.0`）。自检不联网，不读取微信，也不判断远端是否有新版。自定义环境请使用初始化时输出的 Python。自检结果中 `offline_html_ready` 表示现有 JSON 转网页所需的文件及 Python 已就绪，`archive_offline_ready` 表示离线归档所需文件（含 `archive_search.py`、`archive_reader.py`、`archive_taxonomy.py`、`archive_stats.py`、`archive_checkup.py` 等）及 Python SQLite 已就绪，`export_environment_ready` 表示直接导出所需的平台、文件、Python 和模块检查通过。`fts5`、`fts5_trigram` 表示 SQLite FTS5 与 trigram 分词是否可用，`search_mode` 为 `fts5-trigram` 或降级 `like`。`export_environment_ready` 为假时退出码为 1，请按 `hints` 排查；只做离线归档时以 `archive_offline_ready` 为准。通过自检不能确认微信版本兼容或登录状态。
+只查本地版本可运行 `python -B scripts/check_env.py --version`（当前为 `4.3.1`）。自检不联网，不读取微信，也不判断远端是否有新版。自定义环境请使用初始化时输出的 Python。自检结果中 `offline_html_ready` 表示现有 JSON 转网页所需的文件及 Python 已就绪，`archive_offline_ready` 表示离线归档所需文件（含 `archive_search.py`、`archive_reader.py`、`archive_taxonomy.py`、`archive_stats.py`、`archive_checkup.py` 等）及 Python SQLite 已就绪，`export_environment_ready` 表示直接导出所需的平台、文件、Python 和模块检查通过。`fts5`、`fts5_trigram` 表示 SQLite FTS5 与 trigram 分词是否可用，`search_mode` 为 `fts5-trigram` 或降级 `like`。`export_environment_ready` 为假时退出码为 1，请按 `hints` 排查；只做离线归档时以 `archive_offline_ready` 为准。通过自检不能确认微信版本兼容或登录状态。
 
 ## 选择群聊或好友
 
@@ -192,7 +192,7 @@ JSON 的 `sender`、`sender_username` 和 `display_sender` 分别保留原显示
 
 v4.0 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的同时，新增 `scripts/archive.py` 本地资料库；v4.1 增加只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准。只有用户明确要求归档、持续保存、增量更新、资料库备份/恢复或使用阅读器/搜索/分类标签/统计/体检时，才操作资料库；单次导出和 `render_html.py` 不会自动入库。一个资料库对应一个微信账号，可包含多个会话；默认根目录为 `%LOCALAPPDATA%\wechat-chat-export\libraries\`，可用 `--root` 指定私有目录。库目录 `lib_<8hex>/` 内含 `archive.sqlite3`、`objects/`、`pages/chat_<8hex>/聊天记录.html` 与 `images/`、`recovery/`、`staging/`；v4.1 起另有可重建的 `search.sqlite3`，阅读器运行时另有 `reader.state`。目录权限为当前 Windows 用户与 SYSTEM 私有，资料为本地明文，权限不等于加密。v4.3 不常驻后台、不定时读取、不云同步、不写回微信。
 
-版本：`python -B scripts/check_env.py --version` 输出 `4.3.0`，资料库 `FORMAT_VERSION=2`。自检中 `archive_offline_ready` 表示离线归档所需文件及 Python SQLite 就绪，`offline_html_ready` 表示旧 JSON 转网页就绪，`export_environment_ready` 表示直接导出就绪；`fts5`、`fts5_trigram`、`search_mode` 表示 FTS5/trigram 能力与当前搜索模式（`fts5-trigram` 或降级 `like`）。`check_env.py` 的退出码仍由 `export_environment_ready` 决定，只做离线归档时以 `archive_offline_ready` 为准。
+版本：`python -B scripts/check_env.py --version` 输出 `4.3.1`，资料库 `FORMAT_VERSION=2`。自检中 `archive_offline_ready` 表示离线归档所需文件及 Python SQLite 就绪，`offline_html_ready` 表示旧 JSON 转网页就绪，`export_environment_ready` 表示直接导出就绪；`fts5`、`fts5_trigram`、`search_mode` 表示 FTS5/trigram 能力与当前搜索模式（`fts5-trigram` 或降级 `like`）。`check_env.py` 的退出码仍由 `export_environment_ready` 决定，只做离线归档时以 `archive_offline_ready` 为准。
 
 **格式兼容**：格式 1（v4.0）库仍可被 v4.3 读取、搜索、统计、导出、校验和备份；会修改资料库的写命令（`import`、`bind`、`update`、`backfill`、`retry-images`、`rebuild-page`、`resolve`、`category`、`tag`、`repair`）返回 `migration_required`（退出码 1），需先 `migrate`。旧 v4.0 备份/恢复点仍可 `restore`，恢复时自动迁移到格式 2。迁移后旧版 v4.0 程序会以 `format_too_new` 拒绝打开；迁移前建议先 `backup`。
 

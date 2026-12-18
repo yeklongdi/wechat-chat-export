@@ -333,13 +333,15 @@ def test_image_available_missing_failed_counts(capsys, tmp_path):
     item3, _rel3 = image_message(3, data3, status="missing", timestamp=ts("2026-02-01T10:02:00+08:00"))
     item4, _rel4 = image_message(4, data4, status="failed", reason="decode_failed",
                                  timestamp=ts("2026-02-01T10:03:00+08:00"))
-    export = make_export(tmp_path / "images", [item1, item2, item3, item4], images_requested=True)
+    export = make_export(tmp_path / "images", [item1, item2, item3, item4], images_requested=True,
+                         start="2026-02-01T00:00:00+08:00", end="2026-02-02T00:00:00+08:00")
     add_image(export, data1, rel1)
     add_image(export, data2, rel2)
     code, result = run(capsys, "import", "--root", root, "--input", export, "--apply")
     assert code == 0, result
     plain_image = msg(5, "[图片]", local_type="3", type_="图片", timestamp=ts("2026-02-01T10:04:00+08:00"))
-    export2 = make_export(tmp_path / "plain", [plain_image], images_requested=False)
+    export2 = make_export(tmp_path / "plain", [plain_image], images_requested=False,
+                          start="2026-02-01T00:00:00+08:00", end="2026-02-02T00:00:00+08:00")
     code, result = run(capsys, "import", "--root", root, "--input", export2, "--apply")
     assert code == 0, result
 
@@ -385,7 +387,8 @@ def test_month_boundary_uses_beijing_time(capsys, tmp_path):
         msg(1, "十一月", username="wxid_a", timestamp=ts("2025-11-30T23:00:00+08:00")),
         msg(2, "十二月", username="wxid_a", timestamp=boundary),
     ]
-    export = make_export(tmp_path / "month", items)
+    export = make_export(tmp_path / "month", items,
+                         start="2025-11-30T00:00:00+08:00", end="2025-12-02T00:00:00+08:00")
     code, result = run(capsys, "import", "--root", root, "--input", export, "--apply")
     assert code == 0, result
     con = schema.open_library(lib_dir)

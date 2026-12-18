@@ -50,7 +50,8 @@ def _completeness(stats: dict, images_enabled: bool) -> str:
     if not stats["message_count"]:
         return "empty"
     if (stats["pending_conflicts"] or stats["unresolved_sender_count"]
-            or stats["unresolved_reference_count"]):
+            or stats["unresolved_reference_count"]
+            or stats.get("image_missing") or stats.get("image_failed")):
         return "partial"
     if images_enabled and stats["image_total"] > stats["image_available"]:
         return "partial"

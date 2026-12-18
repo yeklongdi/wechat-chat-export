@@ -1,18 +1,18 @@
-# 本地资料库与增量归档（v4.0–v4.3）
+# 本地资料库与增量归档（v4.0–v4.3.1）
 
-v4.3.0 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的同时，提供 `scripts/archive.py` 本地资料库：把旧 JSON 导入或绑定当前微信会话后按需增量归档，每个会话维护一份固定离线网页，并支持冲突核对、图片补齐、校验、恢复点和独立备份恢复。v4.1 增加本机只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准。
+v4.3.1 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的同时，提供 `scripts/archive.py` 本地资料库：把旧 JSON 导入或绑定当前微信会话后按需增量归档，每个会话维护一份固定离线网页，并支持冲突核对、图片补齐、校验、恢复点和独立备份恢复。v4.1 增加本机只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准；v4.3.1 修复七项消息误合并、类型冲突与归档状态缺陷。
 
-只有用户明确要求归档、持续保存、增量更新、资料库备份/恢复或使用阅读器/搜索/分类标签/统计/体检时才操作资料库；普通单次导出和 `render_html.py` 不会自动入库。一个资料库对应一个微信账号，可包含多个会话；两个账号即使在同一群也分别建库。v4.3 不常驻后台、不定时读取、不云同步、不写回微信；`serve` 是用户主动启动的前台只读服务。
+只有用户明确要求归档、持续保存、增量更新、资料库备份/恢复或使用阅读器/搜索/分类标签/统计/体检时才操作资料库；普通单次导出和 `render_html.py` 不会自动入库。一个资料库对应一个微信账号，可包含多个会话；两个账号即使在同一群也分别建库。v4.3.1 不常驻后台、不定时读取、不云同步、不写回微信；`serve` 是用户主动启动的前台只读服务。
 
-**版本与格式**：当前版本 `4.3.0`，`FORMAT_VERSION=2`，支持格式 1（v4.0）和格式 2。格式 1 库仍可阅读、搜索、统计、导出、校验和备份；会修改资料库的写命令需先 `migrate`。旧 v4.0 备份/恢复点可 `restore` 并自动迁移到格式 2。v4.1 的搜索索引独立可重建、不进入备份；v4.2 的分类/标签进入备份；v4.3 提供体检/修复/安全/性能能力。详见[版本、格式与迁移](#版本格式与迁移)。
+**版本与格式**：当前版本 `4.3.1`，`FORMAT_VERSION=2`，支持格式 1（v4.0）和格式 2。格式 1 库仍可阅读、搜索、统计、导出、校验和备份；会修改资料库的写命令需先 `migrate`。旧 v4.0 备份/恢复点可 `restore` 并自动迁移到格式 2。v4.1 的搜索索引独立可重建、不进入备份；v4.2 的分类/标签进入备份；v4.3 提供体检/修复/安全/性能能力；v4.3.1 为稳定性修复，不改变资料库格式。详见[版本、格式与迁移](#版本格式与迁移)。
 
 > **隐私**　资料库、图片、网页、搜索索引、恢复点、备份和另存导出均为本地明文；目录权限仅当前 Windows 用户与 SYSTEM，权限不等于加密。仅处理本人或获授权记录，不承诺零账号风险。公开反馈不要包含真实聊天内容、账号、密钥、数据库、完整路径或未脱敏截图。威胁模型、BitLocker/EFS、加密容器与数据库加密取舍见[安全与加密边界](security.md)。
 
 ## 版本、格式与迁移
 
-| 项目 | v4.3.0 |
+| 项目 | v4.3.1 |
 |---|---|
-| 程序版本 | `4.3.0`（`check_env.py --version`、`archive.py --version`） |
+| 程序版本 | `4.3.1`（`check_env.py --version`、`archive.py --version`） |
 | 资料库格式 | `FORMAT_VERSION=2`；`SUPPORTED_FORMATS=(1, 2)` |
 | 新库 | `init` 直接创建格式 2 |
 | v4.0 格式 1 库 | 可读、可搜索、可统计、可导出、可校验、可备份；会修改资料库的写命令返回 `migration_required` |
@@ -55,6 +55,17 @@ v4.3.0 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的
 - **`library_busy` 约定**：写锁被占用时返回 `status=failed`、`error_code=library_busy`、退出码 2，不是 `status=library_busy`。
 - **报告条数校验**：同目录 `验证报告.json` 的 `message_count` 与 JSON 条数不一致时，以 `report_mismatch` 拒绝导入（退出码 1）。
 - **旧备份恢复**：v4.0 格式 1 备份/恢复点可恢复并自动迁移到格式 2（见上）。
+
+### v4.3.1 稳定性修复（R01–R07）
+
+- **R01 不同来源同秒同文不再合并**：同秒、同发送方、同类型、同内容只作为疑似重复线索（`suspected_duplicates`），两条都保留；只有同一可靠来源分片 + 相同 `local_id` 才给缺失服务端 ID 的旧记录补 ID。A→B 与 B→A 两种顺序都保留两条，疑似提示一致，重复导入不增加消息。
+- **R02 群聊/私聊类型冲突**：预览、`--preview-id` 应用和直接 `--apply` 都核对库内已有 `chat_type` 与整批输入类型；冲突返回 `chat_type_conflict`（退出码 1），不写入任何会话、消息、覆盖区间或网页。预览后库状态变化也不能绕过检查；同名但 `chat_username` 不同的会话仍可独立建档。
+- **R03 多轮图片冲突**：图片冲突记录“本次冲突前的有效首选版本”，`keep-original` 保留上一轮已采用的 B，而不是最早入库的 A；同一图片类型出现更新候选时，旧待核对冲突标为 `resolved`/`decision=superseded`；过期冲突返回 `conflict_stale`，不能覆盖新选择。原图、缩略图分别适用。
+- **R04 缺图完整度**：`content_status` 与网页完整度按会话内尚未解决的缺图/失败图判断，不再只看本批新增失败数；缺图重放仍为 `partial`，补齐文件后为 `complete`，消息数不变。未请求导出的图片不计为导出失败。
+- **R05 旧来源重放不覆盖新名称**：只有尚未处理完的输入才参与改名判定，且取其中声明范围最新的一份；旧来源重放不触发改名。列表、网页标题保留新名，网页路径稳定，旧名仍可作别名查找；更新的真实改名样本仍会更新名称。
+- **R06 声明时间范围校验**：显式声明 `range_start_inclusive`/`range_end_exclusive` 时，顶层消息必须落在左闭右开区间内；越界在预览和应用阶段以 `range_mismatch` 拒绝，不写覆盖或推进进度。合并转发内部时间不受限；缺少边界的旧格式输入仍按消息时间推算。旧库中可证实的矛盾由 `verify` 报告 `message_outside_coverage:<id>`，保留原记录供复核。
+- **R07 无变更导入不返回悬空恢复点**：无业务变更时顶层与逐会话 `recovery_id` 为空，不保留恢复点，`runs` 中的引用同步清空；同批多会话变更共用一个可用的整库恢复点，恢复到新目录后与变更前业务快照一致。
+- 资料库格式仍为 2，保留格式 1 的既有兼容行为。旧库若已有误合并消息，需用原始导出核对，不能承诺自动还原。
 
 ## 快速开始
 
@@ -194,7 +205,9 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 - `--preview` 与 `--apply` 必须二选一。确认时建议带 `--preview-id`；如果输入文件、图片或资料库在预览后发生变化，返回 `status=needs_preview`（退出码 2），不会写入，并给出新的 `preview_id`，按新预览重新确认即可。
 - 也可以 `--apply` 直接应用（仍会校验输入），但会跳过人工确认预览的步骤；AI 助手应先展示预览摘要并得到用户确认。
 - 应用后顶层 `status` 为 `complete`、`partial` 或 `failed`；`partial` 表示部分会话失败或网页待刷新，`failed` 表示全部失败。返回 `chats[]` 逐会话结果、`counts`、`images`、`recovery_id` 和 `feedback`。逐会话结果含 `write_status`、`content_status`、`page_status`、`message_count`、`pending_conflicts`、`gaps`、`page_file`、`reused_page` 等。
-- 同一输入再次导入会复用已完成的来源结果（`sources_reused`），不重复入库；无变化且网页健康时复用原网页（`reused_page=true`）。原 JSON 和验证报告保持不变。
+- 同一输入再次导入会复用已完成的来源结果（`sources_reused`），不重复入库；无变化且网页健康时复用原网页（`reused_page=true`）。原 JSON 和验证报告保持不变。无业务变更时顶层与逐会话 `recovery_id` 为空，不保留恢复点，`runs` 不留下悬空引用；同批多会话变更共用一个整库恢复点。
+- 预览和应用都会核对库内已有会话类型与整批输入类型；同一 `chat_username` 在库内已是群聊却导入私聊（或反向）时返回 `chat_type_conflict`，不写入任何会话。预览后库状态变化也不能绕过检查。同名但 `chat_username` 不同的会话仍可独立建档。
+- 输入显式声明完整区间时，顶层消息必须满足 `range_start_inclusive <= timestamp < range_end_exclusive`；起点可入库，终点及区间外消息在预览和应用阶段以 `range_mismatch` 拒绝，不增加覆盖或推进进度。合并转发内部时间不受限；缺少边界的旧格式输入仍按消息时间推算范围。
 
 ### 会停止导入的情况
 
@@ -208,7 +221,7 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 
 - 同一批 `--input` 可以包含同一会话的多份导出（按会话合并），也可以包含多个不同会话（按 `chat_username` 分别归档到同一库的不同会话）。同一会话的输入按时间范围分别登记覆盖区间。
 - 一个资料库只对应一个微信账号。`metadata.chat_username` 标识聊天对象，不能单独证明登录账号；不同文件只有在用户确认来自同一账号后才归入同一库。无法确认时，分别建库或先只做离线阅读，不要自动连接微信。
-- 同一会话名但 `chat_username` 不同是两个会话；之后用 `--chat` 按名称操作可能重名，需使用 `chat_id` 或准确 `username`。
+- 同一会话名但 `chat_username` 不同是两个会话；之后用 `--chat` 按名称操作可能重名，需使用 `chat_id` 或准确 `username`。同名但标识不同的群聊/私聊可分别建档；同一 `chat_username` 的群聊与私聊类型冲突则整批拒绝。
 
 ## 绑定、更新、回看与补查
 
@@ -274,10 +287,10 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 | `T` | 本次核对结束上界（本次开始时刻 + 1 秒，左闭右开） |
 
 - `bind` 设置 `A` 和 `C` 并完成首次归档；`update` 读取 `[max(A, C-W), T)`，成功后把 `C` 推进到 `T`；`backfill` 只登记补查区间，不推进 `C`；`import` 不设置 `A`/`C`，只登记旧文件声明的覆盖区间。
-- 覆盖区间分三类：`import`（旧文件声明区间，来自 `metadata.range_start_inclusive`/`range_end_exclusive`，缺失时按消息时间推算；空文件可能不登记区间）、`continuous`（`bind`/`update` 的连续核对区间）、`backfill`（补查实际区间）。`status.coverage` 返回合并后的区间并集。
+- 覆盖区间分三类：`import`（旧文件声明区间，来自 `metadata.range_start_inclusive`/`range_end_exclusive`，缺失时按消息时间推算；空文件可能不登记区间）、`continuous`（`bind`/`update` 的连续核对区间）、`backfill`（补查实际区间）。`status.coverage` 返回合并后的区间并集。显式声明的 `import` 区间必须覆盖本批所有顶层消息（左闭右开），否则在预览/应用阶段以 `range_mismatch` 拒绝；合并转发内部时间不参与检查。
 - 已知缺口是覆盖区间并集之间的空档：`gaps`/`known_gaps` 返回 `{start, end}` 列表，网页页头显示“已知缺口 N 段（…未核对）”，例如 1 月与 3 月两份旧档之间会显示“2026 年 2 月未核对”。第一个覆盖区间之前和最后一个覆盖区间之后不算“已知缺口”，但也不代表已核对。
 - 空会话成功核对也能推进 `C`；来源读取失败、结构校验失败或部分来源未读完时不会推进。
-- `status --chat 会话` 常用字段：`archive_start`、`continuous_until`、`last_checked_at`、`coverage`、`known_gaps`、`message_count`、`forwarded_count`、`pending_conflicts`、`unresolved_sender_count`、`unresolved_reference_count`、`image_total`、`image_available`、`images_enabled`、`content_version`、`page_status`、`published_version`、`page_sha256`、`page_bytes`、`page_published_at`、`page_last_error`、`page_file`、`recent_runs`（最近 5 次）、`recovery_points`、`search_index`、`category`、`tags`。`category` 为 `{"id","name"}` 或 `null`；`tags` 为 `[{"id","name"}]`。
+- `status --chat 会话` 常用字段：`archive_start`、`continuous_until`、`last_checked_at`、`coverage`、`known_gaps`、`message_count`、`forwarded_count`、`pending_conflicts`、`unresolved_sender_count`、`unresolved_reference_count`、`image_total`、`image_available`、`image_missing`、`image_failed`、`images_enabled`、`content_version`、`page_status`、`published_version`、`page_sha256`、`page_bytes`、`page_published_at`、`page_last_error`、`page_file`、`recent_runs`（最近 5 次）、`recovery_points`、`search_index`、`category`、`tags`。`category` 为 `{"id","name"}` 或 `null`；`tags` 为 `[{"id","name"}]`。
 - `status` 不带 `--chat` 返回库概况（`format_version`、`revision`、`chats[]` 的 `category`/`tags`、`categories`、`tags`、`search_index`）、最近运行和恢复点；`list --library` 返回会话列表、`categories`、`tags`。`recent_runs` 中可查看最近操作的 `run_id`、`operation`、`started_at`、`finished_at`、`status`、`stage`、`error_code`、`page_status`、`counts`。
 - `search_index` 是只读状态（`exists`、`state=missing|stale|ready|corrupt`、`stale`、`mode`、`doc_count`、`message_count`、`library_revision`、`revision`、`built_at`、`index_version`）；`status` 不会自动建索引。
 - 若系统时间回退到 `C` 之前，`update` 返回 `clock_rollback` 并暂停，`C` 不会倒退；核对系统时钟后重试。
@@ -288,9 +301,9 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 
 - 有效正数 `server_id`：只在同库同会话内匹配。内容一致记 `duplicate`；缺失信息有可靠证据时补全（`enriched`），不覆盖已有正文、发送方和显示名。`server_id` 按字符串处理，超长数字不丢精度；无效、零或负数不作为可靠 ID。
 - 无有效 `server_id`：在同一已确认来源分片内，按 `source_database` + `local_id` 定位候选，再核对时间、发送方、类型和内容；仅局部编号相同不足以合并。若同一局部 ID 对应多条记录，进入待核对区。
-- 跨来源缺少可靠 ID：同秒、同发送方、同类型、同内容只提示疑似重复（`suspected_duplicates`），两条都保留，不自动删除。连续两条“收到”不会被合并。
+- 跨来源缺少可靠 ID：同秒、同发送方、同类型、同内容只提示疑似重复（`suspected_duplicates`），两条都保留，不自动删除。连续两条“收到”不会被合并。候选带有效 `server_id`、库中只有无 ID 旧记录时，也只有同一可靠来源分片 + 相同 `local_id` 才能关联并补 ID；同秒同人同文不能作为补 ID 依据。
 - 同一 `server_id` 的正文、已知发送方、引用、合并转发或卡片等字段矛盾：原记录保留，候选进入待核对区（`conflict`），不覆盖原记录；解决前候选不计入正式消息总数。`conflict` 的 `reason` 会列出冲突字段，如 `content`、`sender_username`、`reference`、`forwarded`、`app_message`。
-- 旧记录后来获得可靠 ID 或更完整引用：只有唯一且一致的来源证据才关联旧记录并补全，否则进入待核对区。原消息后来在微信端不可见时，资料库保留现有记录，不联动删除。
+- 旧记录后来获得可靠 ID 或更完整引用：只有同一可靠来源分片 + 相同 `local_id` 的唯一证据才关联旧记录并补全；同秒、同人、同文只作疑似重复线索。原消息后来在微信端不可见时，资料库保留现有记录，不联动删除。
 - 合并转发外层消息计一次，转发明细按父消息和序号保存；引用只关联同会话原消息；两次不同的转发仍是两条外层消息。
 - 同一输入再次导入会复用来源摘要和记录序号；若图片后补、上次未完成或网页过期，会继续相应步骤。图片作为独立统计，不加入消息数。
 
@@ -320,7 +333,7 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 | `adopt-candidate` | 更新原消息为候选内容，保留原消息编号与 `server_id` | 采用候选图片版本 |
 | `split` | 候选拆为独立新消息，使用新的库内编号且不再占用原 `server_id`；原记录继续保留原 `server_id` | 不支持，返回 `invalid_arguments` |
 
-- 只有 `pending` 冲突可处理；已处理的返回 `conflict_not_pending`，不存在的返回 `conflict_not_found`。图片冲突不支持 `split`（退出码 1），请选择 `keep-original` 或 `adopt-candidate`。
+- 只有 `pending` 冲突可处理；已处理的返回 `conflict_not_pending`，不存在的返回 `conflict_not_found`。图片冲突不支持 `split`（退出码 1），请选择 `keep-original` 或 `adopt-candidate`。同一图片类型出现更新候选时，旧待核对冲突会标记为 `resolved`/`decision=superseded`；若旧冲突仍为 `pending` 但当前首选图已变化，处理时返回 `conflict_stale`，不会覆盖新选择。
 - 处理决定会保存并在再次导入同一候选时复用：不会反复要求选择，也不会重复新增消息。`review --all` 可查看已处理决定。
 - `resolve` 会写资料库并自动发布网页；返回 `status`、`conflict_id`、`decision`、`resolved_message_id`、`write_status`、`page_status`、`page_file`、`recovery_id`。若网页待刷新，`status=partial`、`page_status=pending`，之后 `rebuild-page`。处理前若库内已有会话，会先建立整库恢复点。
 
@@ -329,9 +342,9 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 ### 普通图片
 
 - 只处理普通图片（`local_type=3` / 类型“图片”）；语音、视频、表情、文件本体、转发内嵌图片仍不提取。实时归档的图片默认关闭，`bind`/`update`/`backfill` 传 `--include-images` 后按会话记住；`import` 按 JSON 中 `image_export` 记录导入已有图片，不受该开关影响。
-- 图片按完整 SHA-256 存入 `objects/<前2位>/<完整摘要>.<扩展名>`，同图只存一份；`assets` 记录摘要、字节数和格式，`message_assets` 记录每条消息的原图/缩略图/缺图/失败状态。缺图可补缩略图，缩略图可补原图；原图不会被缩略图、缺图或失败覆盖。出现两份不同的原图（或不同的缩略图）时保留两份并进入图片冲突，等待核对。
+- 图片按完整 SHA-256 存入 `objects/<前2位>/<完整摘要>.<扩展名>`，同图只存一份；`assets` 记录摘要、字节数和格式，`message_assets` 记录每条消息的原图/缩略图/缺图/失败状态。缺图可补缩略图，缩略图可补原图；原图不会被缩略图、缺图或失败覆盖。出现两份不同的原图（或不同的缩略图）时保留两份并进入图片冲突，等待核对。多轮冲突按图片类型记录“本次冲突前的有效首选版本”，`keep-original` 保留上一轮已采用的版本，不会回退到最早入库版本；旧冲突被标为 `superseded`，过期冲突返回 `conflict_stale`。
 - 网页副本位于 `pages/chat_<8hex>/images/<序号>_<摘要前12位>.<扩展名>`；同一会话内同一图片只复制一份，序号稳定，不覆盖旧图；同名文件内容不符时会使用新的序号。网页只使用这些副本，不直接引用 `objects/` 原图。
-- 图片统计：`images_added`（新增）、`images_upgraded`（升级，如缺图→缩略图、缩略图→原图）、`images_duplicate`（重复）、`images_conflict`（冲突）、`images_missing`（缺图）、`images_failed`（失败）、`images_ignored`（忽略，如已有原图时又收到缩略图）。`content_status=partial` 通常表示本次结果仍有待核对冲突、未确认引用、缺图或失败图片；`status` 的 `image_total`/`image_available` 显示图片总数与可用数。
+- 图片统计：`images_added`（新增）、`images_upgraded`（升级，如缺图→缩略图、缩略图→原图）、`images_duplicate`（重复）、`images_conflict`（冲突）、`images_missing`（缺图）、`images_failed`（失败）、`images_ignored`（忽略，如已有原图时又收到缩略图）。`content_status=partial` 按会话内尚未解决的待核对冲突、未确认引用、缺图或失败图片判断，不只看本批新增失败数；缺图重放仍为 `partial`，补齐后为 `complete`。未请求导出的图片不计为导出失败。`status` 的 `image_total`/`image_available`/`image_missing`/`image_failed` 显示图片总数、可用数与未解决缺图/失败数。
 - 缺图或失败时保留文字占位，网页显示缺失/失败提示；之后可用 `retry-images` 重试，或补上图片后重新导入同一 JSON（输入摘要会变化）。`retry-images` 只重试已归档记录中仍缺的普通图片，不新增消息；未开启图片归档时需 `--include-images`，实际重试时会开启并记住该会话的图片偏好。
 - 重试范围是已归档图片消息中仍缺原图（含只有缩略图、缺图或失败）的记录；按服务端 ID 或来源分片 + 本地 ID 匹配已归档消息。若没有需要重试的记录，返回 `write_status=unchanged`、`needy_before=0`，不访问微信。
 
@@ -368,7 +381,7 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 ```
 
 - `verify [--chat 会话]` 只读校验，不修改资料库、网页或图片，不占用写锁。省略 `--chat` 时校验库内全部会话。
-- 检查内容：SQLite `integrity_check`、格式版本、每条消息的 `content_hash` 与 `server_id` 合法性、覆盖区间与 `known_gaps` 一致性、拆分记录、图片对象是否存在且字节数/SHA-256 一致、网页摘要与网页图片清单（含网页图片 SHA-256）。`problems` 非空时 `status=failed`（退出码 1）；否则 `status=passed`（退出码 0）。
+- 检查内容：SQLite `integrity_check`、格式版本、每条消息的 `content_hash` 与 `server_id` 合法性、覆盖区间与 `known_gaps` 一致性、顶层消息是否落在覆盖区间内（旧库可证实的矛盾报告 `message_outside_coverage:<id>`，保留原记录供复核）、拆分记录、图片对象是否存在且字节数/SHA-256 一致、网页摘要与网页图片清单（含网页图片 SHA-256）。`problems` 非空时 `status=failed`（退出码 1）；否则 `status=passed`（退出码 0）。
 - 格式 1 库仍可 `verify`：`format_version` 在 `SUPPORTED_FORMATS` 内；若低于当前格式，`warnings` 增加 `format_outdated`。格式 1 库的 `verify` 不等同于迁移；写命令仍需先 `migrate`。
 - `warnings` 提示需要处理但不直接判失败的情况：`page_pending`（网页待刷新）、`page_missing`、`page_modified`（网页被手工修改）、`page_image_missing`、`page_image_mismatch`、`interrupted_run`（中断的运行）、`unfinished_source`（未完成的来源）、`format_outdated`（旧格式）、`orphan_object`（未被引用的图片对象）。`page_pending` 字段统计待刷新网页数。
 - 返回 `status`、`operation=verify`、`library_id`、`format_version`、`problems`、`warnings`、`chats[]`（`chat_id`、`message_count`、`page_status`、`pending_conflicts`、`assets`）、`page_pending`。输出不含正文、会话名、账号或绝对路径，可用于脱敏反馈；`chat_id` 等内部 ID 仍建议按需提供。
@@ -378,7 +391,7 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 
 - 在会改变资料的操作前，如果库内已有会话，工具会先自动建立整库恢复点：`recovery/<rec_id>/archive.sqlite3`（数据库一致性快照）和 `manifest.json`（库 ID、格式版本、时间、原因、数据库摘要、被引用图片清单与计数）。图片不复制，仍与主库共用 `objects/`。
 - 恢复点是整库快照，不是单会话撤销：它包含库内全部会话。恢复到新目录后，所有会话都会回到该恢复点的状态；恢复前请确认会影响哪些会话。原资料库不会被自动替换，原库保留以便撤销。
-- 默认保留最近 3 个成功恢复点，较旧的会自动清理。没有实际变化的操作可能不保留新恢复点。`status` 和 `status --chat` 的 `recovery_points` 列出可用恢复点（`recovery_id`、`created_at`、`reason`、`message_count`、`db_bytes`）。
+- 默认保留最近 3 个成功恢复点，较旧的会自动清理。没有实际变化的操作不保留新恢复点：无变更导入的顶层与逐会话 `recovery_id` 为空，`runs` 中对应引用同步清空；同批多会话变更共用一个整库恢复点。`status` 和 `status --chat` 的 `recovery_points` 列出可用恢复点（`recovery_id`、`created_at`、`reason`、`message_count`、`db_bytes`）。
 - 恢复点只保存数据库快照与图片引用清单，不复制图片；它不能抵御磁盘损坏，也不能恢复之后被删除或损坏的图片对象。需要跨磁盘/换电脑的完整备份请用 `backup`。
 - 恢复点与备份也可能保留敏感内容；删除网页或重新导入不会自动清除它们。请按明文资料一并保管和清理。
 
@@ -452,6 +465,9 @@ $preview.chats | Format-Table name, @{n='新增';e={$_.counts.new}}, @{n='重复
 | `invalid_arguments` | 参数不合法（如 `repair` 未二选一、`search` 空查询/超限、`--include-images` 与 `--no-images` 同用） | 按 `reason`/`hint` 修正参数；`repair` 的参数错误退出码为 1。 |
 | `clock_rollback` | 系统时间早于连续核对上界 `C` | 核对系统时钟后重试；`C` 不会倒退。 |
 | `chat_identity_conflict` | 本机会话类型与库内记录不一致 | 核对准确会话 ID，不要强行更新。 |
+| `chat_type_conflict` | 导入输入与库内已有会话类型不一致，或同批输入类型不一致 | 核对 `chat_username` 与 `chat_type`；同名但不同标识的会话可独立建档。 |
+| `range_mismatch` | 顶层消息超出输入显式声明的完整时间范围 | 核对 `metadata.range_start_inclusive`/`range_end_exclusive` 或重新导出；转发内部时间不受限。 |
+| `conflict_stale` | 图片冲突已过期，当前首选图已变化 | 用 `review` 查看最新冲突，不要用旧冲突覆盖当前选择。 |
 | `page_modified` | 网页被手工修改，默认不覆盖 | 确认后用 `rebuild-page --replace-modified`，会先保存副本；`rebuild-page` 顶层为 `partial`、退出码 0。 |
 | `page_status=pending` | 资料已提交但网页待刷新 | 关闭占用网页的程序后运行 `rebuild-page`；旧网页仍可用。 |
 | `report_mismatch` | 同目录验证报告的 `message_count`、JSON 字节数或 SHA-256 与 JSON 不一致 | 重新导出或移走不匹配报告；退出码 1。 |

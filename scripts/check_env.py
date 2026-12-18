@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-VERSION = "4.3.0"
+VERSION = "4.3.1"
 ROOT = Path(__file__).resolve().parent
 VIEWER = ("render_html.py", "viewer.html", "export_paths.py", "message_display.py")
 EXPORT = ("export_wechat.py", "chat_catalog.py", "image_export.py", "vendor/message.py",

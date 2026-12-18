@@ -73,32 +73,21 @@ def _record_conflict(con, chat_id, message_id, original, candidate, kind, source
 
 
 def _find_unidentified(con, chat_id, candidate):
-    """候选已有服务端 ID，但库中旧记录没有；只有唯一且一致的证据才关联。"""
-    if candidate.get("source_database") and candidate.get("local_id"):
-        rows = con.execute(
-            "SELECT * FROM messages WHERE chat_id=? AND server_id IS NULL AND source_database=? AND local_id=? ORDER BY id",
-            (chat_id, candidate["source_database"], candidate["local_id"]),
-        ).fetchall()
-        if len(rows) == 1:
-            return "one", rows[0]
-        if len(rows) > 1:
-            return "ambiguous", rows[0]
+    """候选已有服务端 ID，但库中旧记录没有；只有同一可靠来源行才关联。
+
+    同秒、同人、同内容可能来自两个不同分片，只能作为疑似重复线索，
+    不能作为给旧记录补服务端 ID 的依据。
+    """
+    if not (candidate.get("source_database") and candidate.get("local_id")):
+        return "none", None
     rows = con.execute(
-        "SELECT * FROM messages WHERE chat_id=? AND server_id IS NULL AND timestamp=? ORDER BY id",
-        (chat_id, candidate["timestamp"]),
+        "SELECT * FROM messages WHERE chat_id=? AND server_id IS NULL AND source_database=? AND local_id=? ORDER BY id",
+        (chat_id, candidate["source_database"], candidate["local_id"]),
     ).fetchall()
-    matches = []
-    for row in rows:
-        try:
-            status, _detail = compare_messages(json.loads(row["payload"]), candidate)
-        except (ValueError, TypeError):
-            continue
-        if status in {"same", "enrich"}:
-            matches.append(row)
-    if len(matches) == 1:
-        return "one", matches[0]
-    if len(matches) > 1:
-        return "ambiguous", matches[0]
+    if len(rows) == 1:
+        return "one", rows[0]
+    if len(rows) > 1:
+        return "ambiguous", rows[0]
     return "none", None
 
 
@@ -206,8 +195,8 @@ def ingest_messages(con: sqlite3.Connection, chat_id: int, candidates: list[dict
                                 counts["conflicts_created"] += 1
                         outcome = "conflict"
         else:
+            related_id = _find_suspected(con, chat_id, candidate)
             if not server_id:
-                related_id = _find_suspected(con, chat_id, candidate)
                 has_unidentified = True
             message_id = _insert_message(con, chat_id, candidate, now, hash_value=candidate_hash)
             outcome = "new"
@@ -260,6 +249,22 @@ def _record_image_conflict(con, message_id, original_sha, result, now, dry_run, 
     ).fetchone()
     if existing:
         return
+    # 同一图片类型出现更新的候选时，旧待核对冲突已过期；保留记录但不再允许处理，
+    # 避免用户处理旧冲突时覆盖后来选定的首选图。
+    pending = con.execute(
+        "SELECT id,candidate FROM conflicts WHERE message_id=? AND kind='image' AND status='pending'",
+        (message_id,),
+    ).fetchall()
+    for row in pending:
+        try:
+            old_variant = json.loads(row["candidate"]).get("image", {}).get("variant")
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if old_variant == result["variant"]:
+            con.execute(
+                "UPDATE conflicts SET status='resolved',decision='superseded',resolved_message_id=?,resolved_at=? WHERE id=?",
+                (message_id, now, row["id"]),
+            )
     con.execute(
         "INSERT INTO conflicts (chat_id,message_id,kind,reason,original,candidate,candidate_hash,source_id,"
         "status,created_at) VALUES (?,?,'image','image_conflict',?,?,?,?,'pending',?)",
@@ -295,7 +300,8 @@ def apply_image_result(con: sqlite3.Connection, lib_dir, message_id: int, result
                         "created_at,updated_at) VALUES (?,?,'original','',?,0,?,?)",
                         (message_id, sha, origin, now, now),
                     )
-                _record_image_conflict(con, message_id, originals[0]["asset_sha256"], result, now, dry_run, source_id)
+                preferred = [row for row in originals if row["preferred"]] or originals
+                _record_image_conflict(con, message_id, preferred[-1]["asset_sha256"], result, now, dry_run, source_id)
                 return "conflict"
             had_rows = bool(rows)
             _ensure_asset(con, lib_dir, result, now, dry_run, durable)
@@ -319,7 +325,8 @@ def apply_image_result(con: sqlite3.Connection, lib_dir, message_id: int, result
                     "created_at,updated_at) VALUES (?,?,'thumbnail','',?,0,?,?)",
                     (message_id, sha, origin, now, now),
                 )
-            _record_image_conflict(con, message_id, thumbnails[0]["asset_sha256"], result, now, dry_run, source_id)
+            preferred = [row for row in thumbnails if row["preferred"]] or thumbnails
+            _record_image_conflict(con, message_id, preferred[-1]["asset_sha256"], result, now, dry_run, source_id)
             return "conflict"
         had_rows = bool(rows)
         _ensure_asset(con, lib_dir, result, now, dry_run, durable)

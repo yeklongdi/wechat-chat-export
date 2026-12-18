@@ -117,8 +117,9 @@ def best_asset_map(con: sqlite3.Connection, chat_id: int) -> dict[int, dict]:
         for variant in ("original", "thumbnail"):
             exported = [item for item in items if item["variant"] == variant and item["asset_sha256"]]
             if exported:
+                # 首选标记优先；没有标记的旧数据取最新入库版本，不能退回最早版本。
                 preferred = [item for item in exported if item["preferred"]] or exported
-                chosen = preferred[0]
+                chosen = preferred[-1]
                 result[message_id] = {
                     "status": "exported", "variant": variant, "sha256": chosen["asset_sha256"],
                     "bytes": chosen["bytes"], "ext": chosen["ext"],
@@ -135,6 +136,19 @@ def best_asset_map(con: sqlite3.Connection, chat_id: int) -> dict[int, dict]:
     return result
 
 
+def preferred_asset_sha(con: sqlite3.Connection, message_id: int, variant: str) -> str:
+    """返回指定图片类型当前有效的首选摘要；与 best_asset_map 的优先级一致。"""
+    rows = con.execute(
+        "SELECT asset_sha256,preferred FROM message_assets "
+        "WHERE message_id=? AND variant=? AND asset_sha256 IS NOT NULL ORDER BY id",
+        (message_id, variant),
+    ).fetchall()
+    if not rows:
+        return ""
+    preferred = [row for row in rows if row["preferred"]] or rows
+    return preferred[-1]["asset_sha256"] or ""
+
+
 def chat_stats(con: sqlite3.Connection, chat_id: int) -> dict:
     row = con.execute(
         "SELECT COUNT(*) AS message_count, COALESCE(SUM(forwarded_count),0) AS forwarded_count, "
@@ -147,8 +161,23 @@ def chat_stats(con: sqlite3.Connection, chat_id: int) -> dict:
         "SELECT COUNT(DISTINCT ma.message_id) FROM message_assets ma JOIN messages m ON m.id=ma.message_id "
         "WHERE m.chat_id=? AND m.is_image=1 AND ma.asset_sha256 IS NOT NULL", (chat_id,)
     ).fetchone()[0]
+    image_states = con.execute(
+        "WITH img AS ("
+        " SELECT m.id AS message_id,"
+        " MAX(CASE WHEN ma.asset_sha256 IS NOT NULL AND ma.variant IN ('original','thumbnail')"
+        " THEN 1 ELSE 0 END) AS has_asset,"
+        " MAX(CASE WHEN ma.variant='failed' THEN 1 ELSE 0 END) AS has_failed,"
+        " MAX(CASE WHEN ma.variant='missing' THEN 1 ELSE 0 END) AS has_missing"
+        " FROM messages m LEFT JOIN message_assets ma ON ma.message_id=m.id"
+        " WHERE m.chat_id=? AND m.is_image=1 GROUP BY m.id)"
+        " SELECT COALESCE(SUM(CASE WHEN has_asset=0 AND has_failed=1 THEN 1 ELSE 0 END),0) AS image_failed,"
+        " COALESCE(SUM(CASE WHEN has_asset=0 AND has_failed=0 AND has_missing=1 THEN 1 ELSE 0 END),0) AS image_missing"
+        " FROM img", (chat_id,)
+    ).fetchone()
     stats = dict(row)
     stats["image_available"] = available
+    stats["image_missing"] = int(image_states["image_missing"] or 0)
+    stats["image_failed"] = int(image_states["image_failed"] or 0)
     stats["pending_conflicts"] = pending_conflict_count(con, chat_id)
     stats["known_gaps"] = coverage_gaps(con, chat_id)
     return stats

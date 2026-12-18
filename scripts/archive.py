@@ -145,9 +145,56 @@ def _rename_chat(con: sqlite3.Connection, chat, name: str, now: str) -> bool:
     return True
 
 
+def _import_source_reused(con, chat_id: int, pkg: "ImportInput") -> bool:
+    source = con.execute(
+        "SELECT status FROM sources WHERE chat_id=? AND kind='import' AND digest=?",
+        (chat_id, pkg.digest),
+    ).fetchone()
+    return source is not None and source["status"] == "complete"
+
+
+def _pending_import_inputs(con, chat_id: int | None, group: list["ImportInput"]) -> list["ImportInput"]:
+    if chat_id is None:
+        return list(group)
+    return [pkg for pkg in group if not _import_source_reused(con, chat_id, pkg)]
+
+
+def _import_display_name(con, chat_id: int | None, group: list["ImportInput"]) -> str:
+    """只有尚未处理完的输入才能改名；取其中声明范围最新的一份。"""
+    pending = _pending_import_inputs(con, chat_id, group)
+    if not pending:
+        return ""
+    return max(enumerate(pending), key=lambda pair: (pair[1].range_end, pair[0]))[1].chat_name
+
+
+def _validate_import_groups(con, groups: dict[str, list["ImportInput"]]) -> None:
+    """在预览和写入前核对整批输入的类型，避免部分写入或绕过预览后的库变化。"""
+    for username, group in groups.items():
+        first = group[0]
+        if any(pkg.chat_type != first.chat_type for pkg in group):
+            raise ArchiveError("import_validate", "chat_type_conflict", "同一会话的输入类型不一致", "核对输入文件")
+        chat = con.execute("SELECT chat_type FROM chats WHERE username=?", (username,)).fetchone()
+        if chat is not None and chat["chat_type"] != first.chat_type:
+            raise ArchiveError(
+                "import_validate", "chat_type_conflict",
+                "会话类型与资料库已有记录不一致，已拒绝写入",
+                "核对会话 ID 与导出类型；同名但不同标识的会话可独立建档",
+            )
+
+
 def _add_coverage(con, chat_id: int, kind: str, start: int, end: int, source_id, run_id, now: str) -> bool:
     if end <= start:
         return False
+    if kind == "import" and source_id is not None:
+        outside = con.execute(
+            "SELECT 1 FROM observations o "
+            "WHERE o.source_id=? AND (o.timestamp<? OR o.timestamp>=?) LIMIT 1",
+            (source_id, start, end),
+        ).fetchone()
+        if outside is not None:
+            raise ArchiveError("import_validate", "range_mismatch",
+                               "消息时间超出输入声明的完整时间范围",
+                               "核对导出范围或重新导出")
     exists = con.execute(
         "SELECT 1 FROM coverage WHERE chat_id=? AND kind=? AND start_ts=? AND end_ts=?",
         (chat_id, kind, start, end),
@@ -220,13 +267,17 @@ def _check_space(lib_dir: Path, needed: int = 0) -> None:
                            "清理空间后重试")
 
 
-def _finish_recovery(con, lib_dir: Path, recovery_id: str, created: bool, changed: bool) -> None:
+def _finish_recovery(con, lib_dir: Path, recovery_id: str, created: bool, changed: bool) -> str:
     if not created:
-        return
+        return recovery_id
     if changed:
         schema.prune_recovery_points(lib_dir, keep=3)
+        return recovery_id
     else:
         schema.delete_recovery_point(lib_dir, recovery_id)
+        con.execute("UPDATE runs SET recovery_id='' WHERE recovery_id=?", (recovery_id,))
+        con.commit()
+        return ""
 
 
 def _empty_counts() -> dict:
@@ -244,8 +295,9 @@ def _empty_images() -> dict:
     return {key: 0 for key in ingest.IMAGE_COUNT_KEYS.values()}
 
 
-def _content_status(counts: dict, images: dict, pending: int, unresolved: int) -> str:
-    if pending or unresolved or counts.get("conflict") or images.get("images_missing") or images.get("images_failed"):
+def _content_status(stats: dict) -> str:
+    if (stats["pending_conflicts"] or stats["unresolved_reference_count"]
+            or stats.get("image_missing") or stats.get("image_failed")):
         return "partial"
     return "complete"
 
@@ -271,6 +323,7 @@ class ImportInput:
         self.chat_type = "group"
         self.range_start = 0
         self.range_end = 0
+        self.range_declared = False
 
 
 def _sniff_image(data: bytes) -> str:
@@ -399,8 +452,9 @@ def load_import_input(path: Path) -> ImportInput:
         "group" if chat_username.endswith("@chatroom") else "private")
     pkg.images_requested = bool((metadata.get("media_summary") or {}).get("images_requested")) if isinstance(metadata.get("media_summary"), dict) else False
     start_value, end_value = metadata.get("range_start_inclusive"), metadata.get("range_end_exclusive")
+    pkg.range_declared = bool(start_value and end_value)
     try:
-        if start_value and end_value:
+        if pkg.range_declared:
             pkg.range_start = int(parse_iso(start_value).timestamp())
             pkg.range_end = int(parse_iso(end_value).timestamp())
         else:
@@ -411,6 +465,15 @@ def load_import_input(path: Path) -> ImportInput:
         raise ArchiveError("import_validate", "invalid_time_range", "输入时间范围无效", "确认 metadata 时间字段") from exc
     if pkg.range_end < pkg.range_start:
         raise ArchiveError("import_validate", "invalid_time_range", "输入时间范围倒置", "确认 metadata 时间字段")
+    if pkg.range_declared:
+        for index, item in enumerate(messages):
+            timestamp = item["timestamp"]
+            if timestamp < pkg.range_start or timestamp >= pkg.range_end:
+                raise ArchiveError(
+                    "import_validate", "range_mismatch",
+                    "消息时间超出输入声明的完整时间范围",
+                    f"第 {index + 1} 条顶层消息不在 metadata.range_start_inclusive 至 range_end_exclusive 内；核对导出范围或重新导出",
+                )
 
     report_path = pkg.json_path.parent / "验证报告.json"
     report_bytes = None
@@ -507,27 +570,27 @@ def _preview_import(con, lib_dir: Path, inputs: list[ImportInput], now: str) -> 
     ensure_private_dir(preview_dir)
     existing_assets = {row[0]: row[1] for row in con.execute("SELECT sha256,bytes FROM assets")}
     revision = con.execute("SELECT revision FROM library WHERE id=1").fetchone()[0]
+    groups: dict[str, list[ImportInput]] = {}
+    for pkg in inputs:
+        groups.setdefault(pkg.chat_username, []).append(pkg)
+    _validate_import_groups(con, groups)
     _begin(con)
     try:
-        groups: dict[str, list[ImportInput]] = {}
-        for pkg in inputs:
-            groups.setdefault(pkg.chat_username, []).append(pkg)
         chats = []
         for username, group in groups.items():
             first = group[0]
-            if any(pkg.chat_type != first.chat_type for pkg in group):
-                raise ArchiveError("import_validate", "chat_type_conflict", "同一会话的输入类型不一致", "核对输入文件")
             chat = con.execute("SELECT * FROM chats WHERE username=?", (username,)).fetchone()
             gaps_before = state.coverage_gaps(con, chat["id"]) if chat else []
             content_changed = False
             new_chat = chat is None
             if chat is None:
-                chat_id = _new_chat(con, username, first.chat_name, first.chat_type, now)
+                chat_id = _new_chat(con, username, _import_display_name(con, None, group), first.chat_type, now)
                 chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
                 content_changed = True
             else:
                 chat_id = chat["id"]
-                if _rename_chat(con, chat, first.chat_name, now):
+                name = _import_display_name(con, chat_id, group)
+                if name and _rename_chat(con, chat, name, now):
                     content_changed = True
                     chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
             max_message_id = con.execute("SELECT COALESCE(MAX(id),0) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0]
@@ -625,8 +688,7 @@ def _load_preview(lib_dir: Path, preview_id: str) -> dict | None:
 
 def _apply_import_chat(con, lib_dir: Path, group: list[ImportInput], now: str, recovery_id: str) -> dict:
     first = group[0]
-    if any(pkg.chat_type != first.chat_type for pkg in group):
-        raise ArchiveError("import_validate", "chat_type_conflict", "同一会话的输入类型不一致", "核对输入文件")
+    _validate_import_groups(con, {first.chat_username: group})
     _begin(con)
     try:
         chat = con.execute("SELECT * FROM chats WHERE username=?", (first.chat_username,)).fetchone()
@@ -634,12 +696,13 @@ def _apply_import_chat(con, lib_dir: Path, group: list[ImportInput], now: str, r
         content_changed = False
         new_chat = chat is None
         if chat is None:
-            chat_id = _new_chat(con, first.chat_username, first.chat_name, first.chat_type, now)
+            chat_id = _new_chat(con, first.chat_username, _import_display_name(con, None, group), first.chat_type, now)
             chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
             content_changed = True
         else:
             chat_id = chat["id"]
-            if _rename_chat(con, chat, first.chat_name, now):
+            name = _import_display_name(con, chat_id, group)
+            if name and _rename_chat(con, chat, name, now):
                 content_changed = True
                 chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
         counts = _empty_counts()
@@ -703,7 +766,7 @@ def _apply_import_chat(con, lib_dir: Path, group: list[ImportInput], now: str, r
         "operation": "import", "library_id": schema.library_info(con)["library_id"],
         "chat_id": chat["chat_id"], "chat": chat["name"], "chat_username": chat["username"],
         "write_status": "committed" if content_changed else "unchanged",
-        "content_status": _content_status(counts, images, stats["pending_conflicts"], stats["unresolved_reference_count"]),
+        "content_status": _content_status(stats),
         "page_status": page["page_status"], "counts": counts, "images": images,
         "sources_reused": sources_reused, "new_chat": new_chat,
         "data_changed": bool(processed_sources or coverage_added or content_changed),
@@ -732,7 +795,11 @@ def cmd_import(args) -> dict:
                 exc.reason = f"第 {index + 1} 份输入：{exc.reason}"
                 raise
         now = now_iso()
+        groups: dict[str, list[ImportInput]] = {}
+        for pkg in inputs:
+            groups.setdefault(pkg.chat_username, []).append(pkg)
         with schema.LibraryLock(lib_dir):
+            _validate_import_groups(con, groups)
             _recover_incomplete(con, lib_dir, now)
             if args.preview:
                 preview = _preview_import(con, lib_dir, inputs, now)
@@ -752,9 +819,6 @@ def cmd_import(args) -> dict:
                     return preview
             _check_space(lib_dir, sum(pkg.json_path.stat().st_size for pkg in inputs) * 2)
             recovery_id, recovery_created = _recovery_guard(con, lib_dir, "import")
-            groups: dict[str, list[ImportInput]] = {}
-            for pkg in inputs:
-                groups.setdefault(pkg.chat_username, []).append(pkg)
             results = []
             any_changed = False
             for group in groups.values():
@@ -768,12 +832,15 @@ def cmd_import(args) -> dict:
                     results.append({"status": "failed", "operation": "import", "chat": group[0].chat_name,
                                     "error_code": getattr(exc, "error_code", "archive_failed"),
                                     "reason": str(exc)[:200]})
-            _finish_recovery(con, lib_dir, recovery_id, recovery_created, any_changed)
+            final_recovery_id = _finish_recovery(con, lib_dir, recovery_id, recovery_created, any_changed)
+            for item in results:
+                if item.get("status") in {"complete", "partial"}:
+                    item["recovery_id"] = final_recovery_id
             overall = "complete"
             if any(item["status"] != "complete" for item in results):
                 overall = "partial" if any(item["status"] in {"complete", "partial"} for item in results) else "failed"
             output = {"status": overall, "operation": "import", "library_id": info["library_id"],
-                      "chats": results, "recovery_id": recovery_id,
+                      "chats": results, "recovery_id": final_recovery_id,
                       "counts": _sum_results(results, "counts"), "images": _sum_results(results, "images")}
             if any(item.get("page_status") == "pending" for item in results):
                 output["message"] = "资料库已更新，网页待刷新"
@@ -888,7 +955,7 @@ def _live_result(con, lib_dir: Path, chat_id: int, operation: str, counts: dict,
         "operation": operation, "library_id": schema.library_info(con)["library_id"],
         "chat_id": chat["chat_id"], "chat": chat["name"], "chat_username": chat["username"],
         "write_status": write_status,
-        "content_status": _content_status(counts, images, stats["pending_conflicts"], stats["unresolved_reference_count"]),
+        "content_status": _content_status(stats),
         "page_status": page["page_status"], "counts": counts, "images": images,
         "message_count": stats["message_count"], "pending_conflicts": stats["pending_conflicts"],
         "gaps": state.gaps_to_iso(stats["known_gaps"]),
@@ -1400,7 +1467,19 @@ def cmd_resolve(args) -> dict:
                 resolved_message_id = message_id
                 if conflict["kind"] == "image":
                     variant = candidate.get("image", {}).get("variant")
-                    chosen = original.get("image", {}).get("sha256") if args.decision == "keep-original" else candidate.get("image", {}).get("sha256")
+                    original_sha = original.get("image", {}).get("sha256")
+                    candidate_sha = candidate.get("image", {}).get("sha256")
+                    current_sha = state.preferred_asset_sha(con, message_id, variant)
+                    if args.decision == "keep-original":
+                        if current_sha != original_sha:
+                            raise ArchiveError("resolve", "conflict_stale",
+                                               "该图片冲突已过期，当前首选图片已变化",
+                                               "使用 review 查看最新冲突，不要用旧冲突覆盖当前选择")
+                    elif current_sha not in {original_sha, candidate_sha}:
+                        raise ArchiveError("resolve", "conflict_stale",
+                                           "该图片冲突已过期，当前首选图片已变化",
+                                           "使用 review 查看最新冲突，不要用旧冲突覆盖当前选择")
+                    chosen = original_sha if args.decision == "keep-original" else candidate_sha
                     con.execute(
                         "UPDATE message_assets SET preferred=CASE WHEN asset_sha256=? THEN 1 ELSE 0 END,updated_at=? "
                         "WHERE message_id=? AND variant=?", (chosen, now, message_id, variant),
@@ -1610,6 +1689,7 @@ def cmd_status(args) -> dict:
                     "unresolved_sender_count": stats["unresolved_sender_count"],
                     "unresolved_reference_count": stats["unresolved_reference_count"],
                     "image_total": stats["image_total"], "image_available": stats["image_available"],
+                    "image_missing": stats["image_missing"], "image_failed": stats["image_failed"],
                     "content_version": chat["content_version"],
                     "page_status": publication["status"] if publication else "none",
                     "published_version": publication["published_version"] if publication else 0,
@@ -1679,6 +1759,12 @@ def _verify_library(con, lib_dir: Path, chats: list) -> tuple[list[str], list[st
         for row in con.execute("SELECT start_ts,end_ts FROM coverage WHERE chat_id=?", (chat_id,)):
             if row["end_ts"] <= row["start_ts"]:
                 problems.append(f"coverage_invalid:{chat['chat_id']}")
+        intervals = state.coverage_intervals(con, chat_id)
+        if intervals:
+            for row in con.execute("SELECT id,timestamp FROM messages WHERE chat_id=?", (chat_id,)):
+                timestamp = int(row["timestamp"])
+                if not any(start <= timestamp < end for start, end in intervals):
+                    problems.append(f"message_outside_coverage:{row['id']}")
         for row in con.execute("SELECT id,status,decision,resolved_message_id FROM conflicts WHERE chat_id=?", (chat_id,)):
             if row["status"] == "resolved" and row["decision"] == "split" and row["resolved_message_id"] is None:
                 problems.append(f"split_missing:{row['id']}")

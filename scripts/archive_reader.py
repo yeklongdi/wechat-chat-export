@@ -247,6 +247,13 @@ class ReaderHandler(BaseHTTPRequestHandler):
         self._handle(head=True)
 
     def do_POST(self):
+        # 先读掉有界请求体再拒绝，避免 Windows 关闭带未读数据的连接时触发 RST。
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        if 0 < length <= MAX_BODY:
+            self.rfile.read(length)
         self._error(405, "method_not_allowed", "只读阅读器不支持写入", "写入请使用 archive.py CLI")
 
     do_PUT = do_DELETE = do_PATCH = do_POST

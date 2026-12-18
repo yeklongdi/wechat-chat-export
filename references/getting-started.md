@@ -60,7 +60,7 @@ python -B scripts/archive.py import --input 'D:\导出\读书会' --apply --prev
 
 旧 JSON 导入不需要登录微信。要接入当前微信会话的持续更新，再执行 `bind --chat '读书会' --from 2026-12-01`，之后用 `update --chat '读书会'`；打开 `status --chat '读书会'` 返回的 `page_file` 即可阅读（多库时加 `--library`）。默认资料库在 `%LOCALAPPDATA%\wechat-chat-export\libraries\`，可用 `--root` 指定其他私有目录。资料库、图片、网页、搜索索引、恢复点和备份都是本机明文，目录权限不等于加密；只处理本人或获授权的记录，不承诺零账号风险。
 
-升级后可在 Skill 根目录运行 `python -B scripts/check_env.py --version` 确认版本为 `4.3.0`；`archive_offline_ready` 表示离线归档所需文件及 Python SQLite 已就绪，`fts5`、`fts5_trigram`、`search_mode` 表示全文检索能力与当前模式（`fts5-trigram` 或降级 `like`）。完整命令、预览确认、冲突处理、备份恢复和退出码见[本地资料库与增量归档操作指南](archive.md)。
+升级后可在 Skill 根目录运行 `python -B scripts/check_env.py --version` 确认版本为 `4.3.1`；`archive_offline_ready` 表示离线归档所需文件及 Python SQLite 已就绪，`fts5`、`fts5_trigram`、`search_mode` 表示全文检索能力与当前模式（`fts5-trigram` 或降级 `like`）。完整命令、预览确认、冲突处理、备份恢复和退出码见[本地资料库与增量归档操作指南](archive.md)。
 
 ### 阅读器、搜索、分类标签、统计与体检（v4.1–v4.3）
 

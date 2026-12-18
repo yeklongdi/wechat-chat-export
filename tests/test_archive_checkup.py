@@ -299,9 +299,9 @@ def test_checkup_coverage_rules(capsys, tmp_path):
 
 def test_checkup_reports_known_gap_warning(capsys, tmp_path):
     lib_dir, _ = init_library(capsys, tmp_path)
-    jan = make_export(tmp_path / "jan", [msg(1, "一月")],
+    jan = make_export(tmp_path / "jan", [msg(1, "一月", timestamp=int(schema.parse_iso("2026-01-15T12:00:00+08:00").timestamp()))],
                       start="2026-01-01T00:00:00+08:00", end="2026-02-01T00:00:00+08:00")
-    mar = make_export(tmp_path / "mar", [msg(2, "三月")],
+    mar = make_export(tmp_path / "mar", [msg(2, "三月", timestamp=int(schema.parse_iso("2026-03-15T12:00:00+08:00").timestamp()))],
                       start="2026-03-01T00:00:00+08:00", end="2026-04-01T00:00:00+08:00")
     code, _ = run(capsys, "import", "--root", tmp_path / "libs",
                   "--input", jan, "--input", mar, "--apply")

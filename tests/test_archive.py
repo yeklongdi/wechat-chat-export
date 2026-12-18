@@ -47,7 +47,7 @@ def msg(index, content, *, sender="小林", username="wxid_a", role="contact", t
 
 
 def make_export(folder, messages, *, name="读书会", username="g1@chatroom", chat_type="group",
-                report=True, start="2026-12-01T00:00:00+08:00", end="2026-12-02T00:00:00+08:00",
+                report=True, start="2023-11-15T00:00:00+08:00", end="2023-11-16T00:00:00+08:00",
                 images_requested=False, extra_meta=None):
     folder.mkdir(parents=True, exist_ok=True)
     meta = {
@@ -662,7 +662,8 @@ def test_archive_browser(tmp_path, capsys):
     add_image(a, data, relative)
     code, result = run(capsys, "import", "--root", tmp_path / "libs", "--input", a, "--apply")
     assert code == 0 and result["chats"][0]["message_count"] == 1000
-    conflict = msg(1000, "冲突候选", timestamp=messages[999]["timestamp"], server=1999)
+    conflict = msg(1000, "冲突候选", timestamp=int(schema.parse_iso("2026-12-04T12:00:00+08:00").timestamp()),
+                   server=1999)
     b = make_export(tmp_path / "b", [conflict], start="2026-12-04T00:00:00+08:00",
                     end="2026-12-05T00:00:00+08:00")
     code, result = run(capsys, "import", "--root", tmp_path / "libs", "--input", b, "--apply")
