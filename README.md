@@ -18,7 +18,15 @@ https://github.com/yeklongdi/wechat-chat-export
 帮我导出“读书会”最近 10 分钟的聊天记录，带上本机图片，生成离线网页。遇到重名先让我选。
 ```
 
-默认保存在 `%USERPROFILE%\Documents\WeChat Exports`。双击 `聊天记录.html` 就能搜索、按发言人筛选、跳到指定日期。移动网页时请带上同目录的 `images/`。
+默认保存在 `%USERPROFILE%\Documents\WeChat Exports`。带 `--html` 导出后，打开根目录的 **`全部聊天.html`** 就能在**一个网页**里查看全部已导出会话：左侧切换会话、跨会话搜索、阅读每一条记录，并在「导出检查」中核对条数、校验结果、图片可用情况和未提取媒体。每个会话目录里的独立 `聊天记录.html` 仍会保留。移动网页时请带上整个导出目录（包括各会话文件夹里的 `images/`）。
+
+如果之前已经导出过多个会话，在 Skill 根目录执行下面的命令，就能为已有导出生成或更新同一个总览页：
+
+```powershell
+python -B scripts/render_overview.py "$env:USERPROFILE\Documents\WeChat Exports"
+```
+
+![全部聊天.html 总览与导出检查](references/overview-demo.png)
 
 [B 站演示](https://www.bilibili.com/video/BV1RYns6JERe/) · [使用指南](references/web.md) · [反馈问题](https://github.com/yeklongdi/wechat-chat-export/issues)
 
@@ -63,7 +71,7 @@ v4.1–v4.3.2 新增：
 
 **升级旧资料库**：格式 1/2 库仍可阅读、搜索、导出和备份，但会修改资料库的写命令（如 `import`、`update`、`rebuild-page`、`category`、`repair`）需先运行 `archive.py migrate`；`migrate --dry-run` 可先看计划。迁移前请先 `backup` 或确认恢复点可用；迁移后旧版 v4.x 程序会以 `format_too_new` 拒绝打开。旧 v4.0 备份/恢复点仍可 `restore`，恢复时自动迁移到格式 3。
 
-详细命令和迁移说明见[本地资料库与增量归档操作指南](references/archive.md)。`python -B scripts/check_env.py --version` 应输出 `5.3.0`。缺 FFmpeg 不影响媒体原件归档。见[合成基准](references/reports/benchmark-v5.0.md)。
+详细命令和迁移说明见[本地资料库与增量归档操作指南](references/archive.md)。`python -B scripts/check_env.py --version` 应输出 `5.3.1`。缺 FFmpeg 不影响媒体原件归档。见[合成基准](references/reports/benchmark-v5.0.md)。
 
 </details>
 

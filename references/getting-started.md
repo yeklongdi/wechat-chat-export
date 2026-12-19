@@ -35,16 +35,22 @@
 
 新导出时告诉 AI “导出测试群最近 10 分钟的记录，加上 `--html`”。需要同时归档普通图片时加 `--include-images`。默认只生成 TXT、JSON 和验证报告，`--html` 与 `--list-chats` 互斥。
 
-已有导出时，在 Skill 根目录用 Python 3.11+ 运行下列任一命令，替换示例路径。独立转换只用标准库，无需登录或启动微信，不读取微信数据库、进程内存，也不联网。
+带 `--html` 导出多个会话时，打开导出根目录（默认 `Documents\WeChat Exports`）的 **`全部聊天.html`**：左侧列出全部导出会话并支持跨会话搜索，「导出检查」显示条数、校验结果、完整度、图片和其他未提取媒体，点会话后即可阅读。每个会话目录中的独立 `聊天记录.html` 仍保留。已有导出可在 Skill 根目录仅用标准库重建总览，无需登录或启动微信，不读取微信数据库、进程内存，也不联网：
+
+```powershell
+python -B scripts/render_overview.py "$env:USERPROFILE\Documents\WeChat Exports"
+```
+
+也可单独把某个会话转换为 `聊天记录.html`，或用 `--output` 另存新文件：
 
 ```powershell
 python -B scripts/render_html.py 'D:\导出\测试群'
 python -B scripts/render_html.py 'D:\导出\测试群\聊天记录.json' --output 'D:\导出\测试群\阅读.html'
 ```
 
-双击同目录的 `聊天记录.html` 即可搜索、按发言人或类型筛选、跳转日期、查看引用和合并转发。网页内嵌样式与脚本，使用严格 CSP，不加载外部资源。仅主动点击有效的 HTTP 或 HTTPS 链接时才会打开外部网页。**HTML 含明文聊天记录**，图片仍在同级 `images/`，移动时请一起保管。
+单会话网页可搜索、按发言人或类型筛选、跳转日期、查看引用和合并转发；`全部聊天.html` 还提供跨会话搜索与导出检查。网页内嵌样式与脚本，使用严格 CSP，不加载外部资源。仅主动点击有效的 HTTP 或 HTTPS 链接时才会打开外部网页。**HTML 及总览页都含明文聊天记录**，图片仍在各会话目录的 `images/` 中，移动或分享时请把整个导出根目录一起保管。
 
-独立脚本默认拒绝覆盖，确认要替换目标网页时加 `--overwrite`。导出时的 `验证报告.json` 用 `html_exported` 标记当次是否生成网页，生成时另记 `html_bytes` 和 `html_sha256`。事后转换不改写原报告。
+独立脚本默认拒绝覆盖，确认要替换目标网页时加 `--overwrite`。导出时的 `验证报告.json` 用 `html_exported` 标记当次是否生成网页，生成时另记 `html_bytes` 和 `html_sha256`。事后转换与总览重建不改写原报告。
 
 ## 本地资料库与增量归档（v4.0–v4.3）
 
@@ -60,7 +66,7 @@ python -B scripts/archive.py import --input 'D:\导出\读书会' --apply --prev
 
 旧 JSON 导入不需要登录微信。要接入当前微信会话的持续更新，再执行 `bind --chat '读书会' --from 2026-12-01`，之后用 `update --chat '读书会'`；打开 `status --chat '读书会'` 返回的 `page_file` 即可阅读（多库时加 `--library`）。默认资料库在 `%LOCALAPPDATA%\wechat-chat-export\libraries\`，可用 `--root` 指定其他私有目录。资料库、图片、网页、搜索索引、恢复点和备份都是本机明文，目录权限不等于加密；只处理本人或获授权的记录，不承诺零账号风险。
 
-升级后可在 Skill 根目录运行 `python -B scripts/check_env.py --version` 确认版本为 `5.0.0`；`archive_offline_ready` 表示离线归档所需文件及 Python SQLite 已就绪，`fts5`、`fts5_trigram`、`search_mode` 表示全文检索能力与当前模式（`fts5-trigram` 或降级 `like`）；`optional.ffmpeg`/`optional.ffprobe` 表示可选的媒体探测与播放副本工具是否可用。完整命令、预览确认、冲突处理、备份恢复和退出码见[本地资料库与增量归档操作指南](archive.md)。
+升级后可在 Skill 根目录运行 `python -B scripts/check_env.py --version` 确认版本为 `5.3.1`；`archive_offline_ready` 表示离线归档所需文件及 Python SQLite 已就绪，`fts5`、`fts5_trigram`、`search_mode` 表示全文检索能力与当前模式（`fts5-trigram` 或降级 `like`）；`optional.ffmpeg`/`optional.ffprobe` 表示可选的媒体探测与播放副本工具是否可用。完整命令、预览确认、冲突处理、备份恢复和退出码见[本地资料库与增量归档操作指南](archive.md)。
 
 ### 阅读器、搜索、分类标签、统计与体检（v4.1–v4.3）
 

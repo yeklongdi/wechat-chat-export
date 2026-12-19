@@ -194,14 +194,21 @@ def test_export_html_and_private_report(tmp_path, monkeypatch, capsys, enabled):
     assert all(secret not in str(report) and secret not in json.dumps(report, ensure_ascii=False)
                for secret in (GROUP, PERSON, OWNER, TITLE, "SECRET_BODY", "SecretUser", str(tmp_path), "C:\\"))
     path = Path(result["json_file"]).with_suffix(".html")
+    overview = tmp_path / TITLE / "全部聊天.html"
     if not enabled:
         assert not path.exists() and "html_file" not in result
         assert "html_bytes" not in report and "html_sha256" not in report
+        assert "overview_file" not in result and not overview.exists()
         return
     assert Path(result["html_file"]) == path
     assert report["html_bytes"] == len(path.read_bytes())
     assert report["html_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert payload(path.read_text(encoding="utf-8"))[0]["content"] == BODY
+    assert result["overview_file"] == str(overview)
+    overview_data = json.loads(overview.read_text(encoding="utf-8").split(
+        '<script id="overview-data" type="application/json">', 1)[1].split("</script>", 1)[0])
+    assert overview_data["totals"]["chats"] == 1 and overview_data["totals"]["messages"] == 1
+    assert overview_data["chats"][0]["messages"][0]["content"] == BODY
 
 
 def test_export_with_images(group, tmp_path, capsys):

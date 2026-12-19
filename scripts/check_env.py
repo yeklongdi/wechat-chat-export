@@ -8,9 +8,10 @@ import sys
 
 from export_paths import resource_file
 
-VERSION = "5.3.0"
+VERSION = "5.3.1"
 ROOT = Path(__file__).resolve().parent
-VIEWER = ("render_html.py", "viewer.html", "export_paths.py", "message_display.py")
+VIEWER = ("render_html.py", "render_overview.py", "viewer.html", "overview.html",
+          "export_paths.py", "message_display.py")
 EXPORT = ("export_wechat.py", "chat_catalog.py", "image_export.py", "vendor/message.py",
           "vendor/appmsg.py", "vendor/crypto_backend.py", "vendor/wal_snapshot.py",
           "vendor/wcdb_key_tool_windows.py")
@@ -71,7 +72,8 @@ def check():
     python_ok = sys.version_info >= (3, 11)
     if frozen:
         # 打包后 .py 源文件在 PYZ 归档内，不再按源码文件检查；只核对模板资源。
-        files = [name for name in ("viewer.html", "reader.html") if not resource_file(name).is_file()]
+        files = [name for name in ("viewer.html", "overview.html", "reader.html")
+                 if not resource_file(name).is_file()]
         viewer_ok = python_ok and not files
         archive_ok = python_ok and sqlite_ok and not files
     else:

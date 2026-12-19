@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 
 import image_export
 import render_html
+import render_overview
 from message_display import readable
 from check_env import VERSION
 from chat_catalog import (
@@ -956,6 +957,11 @@ def export(since: int, until: int, output_root: Path, db_dir: Path | None = None
         results = [save_chat(chat, output[chat["username"]], reports[chat["username"]], since, until,
                              output_root, account.contact_file.is_file(), image_account=account if include_images else None,
                              wechat_version=wechat_version, include_html=include_html) for chat in selected]
+    overview_file = None
+    if include_html:
+        with export_stage("output_write", "overview_failed", "统一总览网页写入失败",
+                          "关闭占用 全部聊天.html 的窗口后重试，或运行 render_overview.py 重建"):
+            overview_file = render_overview.build_overview(output_root)["overview_file"]
     result = results[0] if len(results) == 1 else {
         "status": "complete", "chat_count": len(results),
         "messages": sum(item["messages"] for item in results), "exports": results,
@@ -968,6 +974,8 @@ def export(since: int, until: int, output_root: Path, db_dir: Path | None = None
         senders = sum(item["unresolved_sender_count"] for item in results)
         result.update(media_summary=media, unresolved_reference_count=refs, unresolved_sender_count=senders,
                       completeness=completeness(result["messages"], refs, senders, media))
+    if overview_file is not None:
+        result["overview_file"] = overview_file
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return result
 

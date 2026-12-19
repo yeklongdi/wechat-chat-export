@@ -1,0 +1,1040 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; media-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>全部聊天记录</title>
+<style>
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+:root {
+  --bg: #edf2ef; --panel: #ffffff; --ink: #17231e; --muted: #64746c;
+  --line: #dce5df; --green: #0d7a55; --green-dark: #0b5c42; --green-soft: #e7f3ed;
+  --side: #123c2f; --side-ink: #edf7f2; --side-muted: #a9c9bc;
+  --warn: #925000; --danger: #b42318;
+}
+html, body { height: 100%; margin: 0; }
+body {
+  color: var(--ink); background: var(--bg); overflow: hidden;
+  font: 14px/1.58 "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  overflow-wrap: anywhere;
+}
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+.layout { display: grid; grid-template-columns: 300px minmax(0, 1fr); height: 100vh; }
+
+/* 左侧：会话导航与全局搜索 */
+.sidebar { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--side); color: var(--side-ink); }
+.brand { padding: 20px 18px 6px; }
+.brand h1 { margin: 0 0 4px; font-size: 19px; letter-spacing: .02em; }
+.brand p { margin: 0; color: var(--side-muted); font-size: 12px; }
+.side-search { position: relative; padding: 10px 14px 8px; }
+.side-search input {
+  width: 100%; min-height: 38px; border-radius: 9px; border: 1px solid rgba(255,255,255,.18);
+  background: rgba(255,255,255,.09); color: #fff; padding: 7px 54px 7px 11px; outline: none;
+}
+.side-search input::placeholder { color: var(--side-muted); }
+.side-search input:focus { border-color: #86d8b8; background: rgba(255,255,255,.13); box-shadow: 0 0 0 3px rgba(134,216,184,.15); }
+.side-search button {
+  position: absolute; right: 20px; top: 18px; padding: 3px 4px; border: 0; border-radius: 4px;
+  background: transparent; color: #c7e6d9; font-size: 12px;
+}
+.side-search button:hover { color: #fff; }
+.side-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 12px; scrollbar-color: rgba(255,255,255,.25) transparent; }
+.nav-overview {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+  padding: 9px 10px; margin: 4px 0 8px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--side-ink); font-weight: 600; text-align: left;
+}
+.nav-overview:hover { background: rgba(255,255,255,.07); }
+.nav-overview.active { background: rgba(255,255,255,.15); }
+.nav-count { flex: none; font-size: 11px; font-weight: 400; color: var(--side-muted); }
+.chat-item {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px; margin-bottom: 2px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--side-ink); text-align: left; font: inherit;
+}
+.chat-item:hover { background: rgba(255,255,255,.07); }
+.chat-item.active { background: rgba(255,255,255,.15); }
+.chat-item-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.chat-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.chat-count { flex: none; font-size: 11px; color: var(--side-muted); white-space: nowrap; }
+.chat-meta { font-size: 11px; color: #93b6a8; }
+.empty-chats { margin-top: 4px; border-top: 1px solid rgba(255,255,255,.1); padding-top: 4px; }
+.empty-chats summary { padding: 7px 10px; color: var(--side-muted); font-size: 12px; cursor: pointer; list-style: none; }
+.empty-chats summary::-webkit-details-marker { display: none; }
+.empty-chats summary::before { content: "▸ "; }
+.empty-chats[open] summary::before { content: "▾ "; }
+.empty-chats .chat-item { padding-block: 6px; }
+.empty-chats .chat-name { font-weight: 400; color: #d5e6de; }
+.side-foot { padding: 9px 16px 11px; border-top: 1px solid rgba(255,255,255,.1); color: #8db1a2; font-size: 11px; }
+.global-results { padding: 0 2px 10px; }
+#global-summary { margin: 2px 8px 8px; color: #b8d4c8; font-size: 12px; }
+.hit {
+  display: block; width: 100%; margin-bottom: 4px; padding: 8px 9px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--side-ink); text-align: left; font: inherit;
+}
+.hit:hover, .hit:focus-visible { background: rgba(255,255,255,.09); outline: none; }
+.hit-chat { display: flex; justify-content: space-between; gap: 8px; color: #9fc2b4; font-size: 11px; }
+.hit-chat span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hit-text { display: -webkit-box; margin-top: 2px; overflow: hidden; font-size: 12.5px; line-height: 1.5; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.hit mark { padding: 0 1px; border-radius: 2px; background: #f6d97a; color: #17231e; }
+
+/* 主区域：总览 / 导出检查 */
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.overview { flex: 1; min-height: 0; overflow-y: auto; padding: 28px 32px 44px; }
+.page-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+.page-head h2 { margin: 0 0 4px; font-size: 22px; line-height: 1.3; }
+.sub { margin: 0; color: var(--muted); font-size: 12.5px; }
+.muted { color: var(--muted); font-size: 12px; }
+.totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 24px; }
+.total-card { padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: 0 1px 2px rgba(15,61,48,.04); }
+.total-card strong { display: block; font-size: 22px; font-weight: 650; line-height: 1.25; letter-spacing: -.01em; }
+.total-card span { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
+.total-card small { display: block; margin-top: 3px; font-size: 11px; color: var(--muted); }
+.total-card.warn strong { color: var(--warn); }
+.total-card.bad strong { color: var(--danger); }
+.check-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.check-head h3 { margin: 0; font-size: 15px; }
+.check-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.check-filters button {
+  padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: #3f5148; font-size: 12px;
+}
+.check-filters button:hover { border-color: #a9c9b9; }
+.check-filters button.selected { border-color: var(--green); background: var(--green-soft); color: var(--green-dark); font-weight: 600; }
+.check-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; width: 100%;
+  margin-bottom: 8px; padding: 11px 14px; border: 1px solid var(--line); border-radius: 11px;
+  background: var(--panel); color: inherit; text-align: left; font: inherit; box-shadow: 0 1px 1px rgba(15,61,48,.03);
+}
+.check-row:hover { border-color: #8cbca6; box-shadow: 0 2px 7px rgba(15,61,48,.07); }
+.check-main { display: flex; flex-direction: column; gap: 2px; flex: 1 1 260px; min-width: 0; }
+.check-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.check-name { font-size: 14px; font-weight: 600; }
+.check-desc { color: var(--muted); font-size: 12px; }
+.check-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.pill { display: inline-block; padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; background: #f5f8f6; color: #425248; font-size: 11px; font-weight: 400; line-height: 1.5; white-space: nowrap; }
+.pill.ok { border-color: #b7dcc9; background: #e9f5ee; color: #145c41; }
+.pill.soft { border-color: transparent; background: var(--green-soft); color: var(--green-dark); }
+.pill.neutral { background: #f3f4f3; color: #5d6a63; }
+.pill.warn { border-color: #efd4a8; background: #fff5e3; color: var(--warn); }
+.pill.danger { border-color: #f2c1bd; background: #fdecea; color: var(--danger); }
+.overview-note { margin: 18px 0 0; color: var(--muted); font-size: 12px; }
+.empty { padding: 42px 0; color: var(--muted); font-size: 13px; text-align: center; }
+
+/* 主区域：会话阅读 */
+.chat-view { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
+.chat-head { padding: 16px 24px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.chat-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chat-title-row h2 { min-width: 0; margin: 0; font-size: 19px; line-height: 1.35; overflow-wrap: anywhere; }
+#back { flex: none; padding: 4px 9px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--green-dark); font-size: 12.5px; }
+#back:hover { background: var(--green-soft); }
+.chat-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.chat-meta-line { margin-top: 5px; }
+.warn-line { margin-top: 4px; color: var(--warn); font-size: 12px; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 10px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.search-box { display: flex; flex: 1 1 260px; align-items: center; gap: 5px; min-width: 0; }
+input, select, button { min-width: 0; }
+.toolbar input, .toolbar select { min-height: 32px; padding: 5px 9px; border: 1px solid #cfd9d3; border-radius: 6px; background: #fff; color: #26372f; font-size: 13px; }
+.toolbar input { flex: 1; width: 100%; }
+.toolbar input:focus, .toolbar select:focus { border-color: #6fb598; outline: none; box-shadow: 0 0 0 2px rgba(13,122,85,.1); }
+.toolbar button { min-height: 32px; padding: 5px 9px; border: 1px solid #cfd9d3; border-radius: 6px; background: #fff; color: #26372f; font-size: 13px; white-space: nowrap; }
+.toolbar button:hover:enabled { background: #f3f8f5; }
+.toolbar button:disabled { color: #9aa8a1; cursor: default; }
+.toolbar select { max-width: 150px; text-overflow: ellipsis; }
+#hits { flex: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
+#hits:empty { display: none; }
+.messages-wrap { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 24px 28px; }
+.messages { max-width: 920px; margin: 0 auto; }
+#earlier { display: block; margin: 12px auto; padding: 5px 11px; border: 1px solid #cfd9d3; border-radius: 6px; background: #fff; color: #33473d; font-size: 12.5px; }
+.messages footer { display: flex; justify-content: center; gap: 8px; padding: 14px 0 12px; }
+.messages footer button { padding: 5px 11px; border: 1px solid #cfd9d3; border-radius: 6px; background: #fff; color: #33473d; font-size: 12.5px; }
+.row { display: flex; flex-direction: column; align-items: flex-start; margin: 14px 0; }
+.mine { align-items: flex-end; }
+.sender { margin: 0 2px 3px; color: #66756d; font-size: 12.5px; }
+.stamp, .system { width: fit-content; margin: 20px auto 16px; padding: 2px 9px; border-radius: 4px; background: #dde4e0; color: #5c6c64; font-size: 12px; text-align: center; }
+.system { max-width: 88%; margin-block: 14px; padding: 4px 10px; }
+.bubble { max-width: 76%; padding: 9px 13px; border: 1px solid #dce5df; border-radius: 7px; background: #fff; }
+.mine .bubble { border-color: #95ec69; background: #95ec69; }
+.body, .quote, .system, .sender, .card-title { white-space: pre-wrap; }
+.body a, .bubble a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+a:hover { text-decoration-color: var(--green); }
+mark { padding: 0 1px; border-radius: 2px; background: #fff3a8; color: #222; }
+:focus-visible, .located { outline: 2px solid #07c160; outline-offset: 2px; }
+.quote, .placeholder { display: block; max-width: 100%; padding: 7px 10px; border: 0; border-radius: 4px; background: #f1f4f2; color: #4d5b54; font-size: 13px; text-align: left; white-space: pre-wrap; }
+.quote { margin-top: 7px; }
+button.quote:hover:enabled { background: #e5ebe8; }
+.placeholder { color: #66756d; }
+.photo { display: block; max-width: 100%; padding: 0; border: 0; background: transparent; }
+.photo img { display: block; max-width: min(300px, 100%); max-height: 300px; border-radius: 5px; }
+.caption { display: block; margin-top: 4px; color: #66756d; font-size: 12px; text-align: right; }
+.mine .caption { color: #36592c; }
+.card { width: min(340px, 100%); }
+.mine .card { border-color: #dce5df; background: #fff; }
+.card-title { margin-block: 3px; font-weight: 600; }
+.card .detail, .card a { display: block; margin-block: 3px; font-size: 13px; }
+.card .detail { color: #66756d; }
+.card button.toggle { width: 100%; margin-top: 8px; padding: 4px 8px; border: 1px solid #cfd9d3; border-radius: 5px; background: #fff; font-size: 12.5px; }
+.card.open { width: 76%; }
+.entry { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.media-list { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.media-item { min-width: min(420px, 100%); padding: 8px 10px; border: 1px solid #dce5df; border-radius: 5px; background: #f8faf9; }
+.mine .media-item { background: #fff; }
+.media-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.media-meta, .media-status { color: #66756d; font-size: 12px; }
+.media-item audio, .media-item video { display: block; width: 100%; max-width: 100%; margin: 7px 0 3px; }
+.media-item video { max-height: 360px; background: #111; }
+.media-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.media-actions button, .media-actions a { font-size: 12px; }
+.media-status.warn { color: var(--warn); }
+.media-status.ok { color: #1b6e3a; }
+.media-file { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.media-file a { font-weight: 600; }
+dialog { width: 100%; height: 100%; max-width: none; max-height: none; padding: 0; border: 0; background: #151515; color: #fff; }
+dialog[open] { display: flex; flex-direction: column; }
+.actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; }
+.actions button { padding: 5px 11px; border: 1px solid #555; border-radius: 5px; background: #292929; color: #fff; font-size: 13px; }
+.actions button:hover { background: #383838; }
+#stage { flex: 1; display: flex; min-height: 0; overflow: auto; }
+#stage img { flex: none; margin: auto; max-width: 100%; max-height: 100%; object-fit: contain; }
+#stage.actual img { max-width: none; max-height: none; }
+
+@media (max-width: 760px) {
+  html, body { height: auto; min-height: 100%; }
+  body { overflow: visible; }
+  .layout { display: block; height: auto; min-height: 100vh; }
+  .sidebar { display: block; }
+  .side-scroll { max-height: 230px; overflow-y: auto; }
+  .side-foot { display: none; }
+  .overview { overflow: visible; padding: 18px 14px 30px; }
+  .page-head h2 { font-size: 19px; }
+  .totals { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .total-card { padding: 10px 11px; }
+  .total-card strong { font-size: 19px; }
+  .check-row { padding: 10px 11px; }
+  .check-tags { width: 100%; }
+  .chat-head { padding: 12px 12px 9px; }
+  .toolbar { position: sticky; top: 0; z-index: 3; padding: 8px 12px; gap: 6px; }
+  .search-box { flex-basis: 100%; }
+  .toolbar select { flex: 1 1 96px; max-width: none; width: auto; }
+  .toolbar button { flex: none; }
+  .messages-wrap { overflow: visible; padding: 4px 12px 26px; }
+  .bubble, .card.open { max-width: 90%; padding: 8px 10px; }
+  .card.open { width: 90%; }
+  .row { margin-block: 11px; }
+  .media-item { min-width: min(320px, 100%); }
+}
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar" aria-label="会话导航">
+    <div class="brand">
+      <h1>全部聊天记录</h1>
+      <p id="brand-summary"></p>
+    </div>
+    <div class="side-search">
+      <input id="global-query" type="search" placeholder="搜索所有会话的消息" aria-label="搜索所有会话的消息" autocomplete="off" spellcheck="false">
+      <button id="global-clear" type="button" hidden>清空</button>
+    </div>
+    <div class="side-scroll">
+      <div id="side-nav">
+        <button id="overview-btn" class="nav-overview active" type="button"><span>导出检查</span><span id="nav-count" class="nav-count"></span></button>
+        <div id="chat-list"></div>
+      </div>
+      <div id="global-results" hidden>
+        <p id="global-summary" role="status"></p>
+        <div id="global-hits"></div>
+      </div>
+    </div>
+    <div class="side-foot">本地离线文件 · 不联网</div>
+  </aside>
+  <main class="main">
+    <section id="overview" class="overview" aria-labelledby="overview-title">
+      <div class="page-head">
+        <div><h2 id="overview-title">导出检查</h2><p class="sub">核对每个会话的条数、校验结果与图片可用情况</p></div>
+        <span id="generated" class="muted"></span>
+      </div>
+      <div id="totals" class="totals"></div>
+      <div class="check-head"><h3>会话清单</h3><div id="check-filters" class="check-filters" role="group" aria-label="筛选会话">
+        <button data-check="all" type="button">全部</button><button data-check="active" type="button">有消息</button>
+        <button data-check="empty" type="button">无消息</button><button data-check="attention" type="button">需留意</button>
+      </div></div>
+      <div id="overview-list"></div>
+      <div id="overview-empty" class="empty" hidden>没有符合条件的会话</div>
+      <p class="overview-note">本页只展示生成总览时读取到的导出文件。每个会话的行内模式、图片与媒体能力同单独导出的网页；其他媒体未提取时只保留消息条目。</p>
+    </section>
+    <section id="chat-view" class="chat-view" aria-label="会话阅读" hidden>
+      <header class="chat-head">
+        <div class="chat-title-row">
+          <button id="back" type="button">← 返回总览</button>
+          <h2 id="chat-title"></h2>
+          <span id="chat-badges" class="chat-badges"></span>
+        </div>
+        <div id="chat-summary" class="sub chat-meta-line"></div>
+        <div id="chat-range" class="sub chat-meta-line"></div>
+        <div id="unavailable" class="warn-line" role="status"></div>
+      </header>
+      <nav id="chat-toolbar" class="toolbar" aria-label="消息筛选">
+        <div class="search-box">
+          <input id="query" type="search" placeholder="搜索当前会话" aria-label="搜索当前会话" autocomplete="off" spellcheck="false">
+          <span id="hits" role="status"></span>
+          <button id="prev" type="button" disabled>上一条</button>
+          <button id="next" type="button" disabled>下一条</button>
+        </div>
+        <select id="sender" aria-label="发言人"><option value="">全部发言人</option></select>
+        <select id="kind" aria-label="消息类型">
+          <option value="">全部类型</option><option value="text">文字</option>
+          <option value="image">图片</option><option value="quote">引用</option>
+          <option value="call">通话</option><option value="forward">合并转发</option>
+          <option value="card">卡片与文件</option><option value="system">系统消息</option>
+        </select>
+        <select id="media-kind" aria-label="媒体类型">
+          <option value="">全部媒体</option><option value="voice">语音</option>
+          <option value="video">视频</option><option value="file">文件</option>
+        </select>
+        <select id="date" aria-label="跳转日期"><option value="">跳转日期</option></select>
+        <button id="reset" type="button">重置</button>
+      </nav>
+      <div id="messages-wrap" class="messages-wrap">
+        <button id="earlier" type="button" hidden></button>
+        <div id="messages" class="messages"></div>
+        <div id="empty" class="empty" hidden></div>
+        <footer id="chat-footer" hidden><button id="more" type="button"></button><button id="all" type="button">显示全部</button></footer>
+      </div>
+    </section>
+  </main>
+</div>
+<dialog id="lightbox" aria-label="图片查看">
+  <div class="actions"><button id="zoom" type="button">原比例</button><button id="close" type="button">关闭</button></div>
+  <div id="stage"></div>
+</dialog>
+<script id="overview-data" type="application/json">{{payload}}</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const DATA = JSON.parse(byId("overview-data").textContent);
+const chats = DATA.chats, totals = DATA.totals;
+const runs = new Map();
+const messagesWrap = byId("messages-wrap");
+const lightbox = byId("lightbox"), stage = byId("stage"), zoom = byId("zoom");
+const globalQuery = byId("global-query"), globalClear = byId("global-clear");
+const list = byId("messages"), query = byId("query"), sender = byId("sender");
+const kind = byId("kind"), date = byId("date"), hits = byId("hits");
+const mediaKind = byId("media-kind");
+const overview = byId("overview"), chatView = byId("chat-view");
+window.__probeErrors = [];
+const pageSize = 200;
+let activeIndex = -1, runtime = null;
+let results = [], start = 0, rendered = 0, current = -1, keyword = "", terms = [], highlight = null;
+let activeNode = null, jumpTimer = null, unreadable = new Set();
+let checkFilter = "all";
+let globalTimer = null;
+
+function element(tag, cls = "", value = "") {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  node.textContent = value;
+  return node;
+}
+function escapeRegExp(term) { return term.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&"); }
+function pill(value, cls = "") { return element("span", "pill" + (cls ? " " + cls : ""), value); }
+function fillSelect(select, first, entries) {
+  select.replaceChildren();
+  const blank = element("option", "", first);
+  blank.value = "";
+  select.append(blank);
+  const fragment = document.createDocumentFragment();
+  for (const [value, text] of entries) {
+    const option = element("option", "", text);
+    option.value = String(value);
+    fragment.append(option);
+  }
+  select.append(fragment);
+  select.value = "";
+}
+function isMobile() { return window.matchMedia("(max-width: 760px)").matches; }
+const dayOf = row => (row.time || "").match(/^\d{4}-\d{2}-\d{2}/)?.[0] || "";
+const timeOf = row => (row.time || "").replace(/^(\d{4}-\d{2}-\d{2})T/, "$1 ").replace(/\+08:00$/, "");
+
+function paint(parent, text, pattern) {
+  const value = String(text ?? "");
+  if (!pattern) { parent.textContent = value; return; }
+  pattern.lastIndex = 0;
+  let offset = 0, match;
+  while ((match = pattern.exec(value))) {
+    if (!match[0].length) { pattern.lastIndex++; continue; }
+    if (match.index > offset) parent.append(element("span", "", value.slice(offset, match.index)));
+    parent.append(element("mark", "", match[0]));
+    offset = match.index + match[0].length;
+  }
+  if (offset < value.length) parent.append(element("span", "", value.slice(offset)));
+}
+function marked(parent, text) { paint(parent, text, highlight); }
+function label(cls, text, tag = "div") { const node = element(tag, cls); marked(node, text); return node; }
+
+function validationInfo(value) {
+  if (value === "passed") return {label: "校验通过", cls: "ok"};
+  if (value === "failed") return {label: "校验未通过", cls: "danger"};
+  if (value === "mismatch") return {label: "条数不一致", cls: "danger"};
+  return {label: "未校验", cls: "neutral"};
+}
+function completenessInfo(value) {
+  if (value === "complete") return {label: "完整", cls: "soft"};
+  if (value === "partial") return {label: "部分完成", cls: "warn"};
+  if (value === "unknown") return {label: "完整度未知", cls: "neutral"};
+  return null;
+}
+function needsAttention(chat) {
+  const s = chat.stats;
+  return chat.validation !== "passed" || chat.completeness === "partial" || chat.completeness === "unknown"
+    || s.images_available < s.images_total || s.images_missing > 0 || s.media_missing > 0
+    || s.unresolved_senders > 0 || s.unresolved_references > 0 || s.pending_conflicts > 0;
+}
+
+/* 总览与左侧会话列表 */
+function renderTotals() {
+  const box = byId("totals");
+  box.replaceChildren();
+  const add = (value, title, note, cls = "") => {
+    const card = element("div", "total-card" + (cls ? " " + cls : ""));
+    card.append(element("strong", "", value), element("span", "", title));
+    if (note) card.append(element("small", "", note));
+    box.append(card);
+  };
+  add(String(totals.chats), "个会话", "有消息 " + totals.active + " · 无消息 " + totals.empty);
+  add(String(totals.messages), "条消息", totals.active ? "分布在 " + totals.active + " 个会话" : "所选时间段内没有消息");
+  const validationNote = totals.validation_failed ? totals.validation_failed + " 个校验异常"
+    : totals.validation_missing ? totals.validation_missing + " 个未校验" : "导出记录均已回读核对";
+  add(totals.validation_passed + "/" + totals.chats, "校验通过", validationNote, totals.validation_failed ? "bad" : "");
+  if (totals.images_total) {
+    add(totals.images_available + "/" + totals.images_total, "张图片可用",
+        totals.images_total - totals.images_available ? (totals.images_total - totals.images_available) + " 张无法显示" : "图片文件均在导出目录中");
+  }
+  if (totals.partial || totals.unresolved_senders || totals.unresolved_references) {
+    add(String(totals.partial), "个会话部分完成", "未确认发送方 " + totals.unresolved_senders + " 条", "warn");
+  }
+  if (totals.other_media) add(String(totals.other_media), "条其他媒体未提取", "仅保留消息条目与类型");
+}
+function chatItem(index) {
+  const chat = chats[index];
+  const button = element("button", "chat-item");
+  button.type = "button";
+  button.dataset.index = String(index);
+  button.title = chat.title;
+  const top = element("span", "chat-item-top");
+  top.append(element("span", "chat-name", chat.title), element("span", "chat-count", chat.messages.length + " 条"));
+  button.append(top);
+  const meta = [];
+  if (chat.completeness === "partial") meta.push("部分完成");
+  else if (chat.validation !== "passed") meta.push(validationInfo(chat.validation).label);
+  if (chat.range) meta.push(chat.range.slice(0, 10));
+  if (meta.length) button.append(element("span", "chat-meta", meta.join(" · ")));
+  button.onclick = () => openChat(index);
+  return button;
+}
+function renderSidebar() {
+  byId("brand-summary").textContent = totals.chats + " 个会话 · " + totals.messages + " 条消息";
+  byId("nav-count").textContent = totals.chats + " 个";
+  const box = byId("chat-list");
+  box.replaceChildren();
+  const active = [], empty = [];
+  chats.forEach((chat, index) => (chat.messages.length ? active : empty).push(index));
+  for (const index of active) box.append(chatItem(index));
+  if (empty.length) {
+    const details = document.createElement("details");
+    details.className = "empty-chats";
+    details.append(element("summary", "", "无消息的会话（" + empty.length + "）"));
+    for (const index of empty) details.append(chatItem(index));
+    box.append(details);
+  }
+}
+function checkRow(index) {
+  const chat = chats[index], s = chat.stats;
+  const button = element("button", "check-row");
+  button.type = "button";
+  const main = element("span", "check-main");
+  const titleLine = element("span", "check-title-line");
+  titleLine.append(element("strong", "check-name", chat.title));
+  if (needsAttention(chat)) titleLine.append(pill("需留意", "warn"));
+  main.append(titleLine);
+  const desc = [chat.range, chat.summary].filter(Boolean).join(" · ");
+  if (desc) main.append(element("span", "check-desc", desc));
+  const tags = element("span", "check-tags");
+  tags.append(pill(chat.messages.length + " 条", chat.messages.length ? "" : "neutral"));
+  const v = validationInfo(chat.validation);
+  tags.append(pill(v.label, v.cls));
+  const c = completenessInfo(chat.completeness);
+  if (c) tags.append(pill(c.label, c.cls));
+  if (s.images_total) tags.append(pill("图片 " + s.images_available + "/" + s.images_total, s.images_available < s.images_total ? "warn" : "soft"));
+  if (s.other_media) tags.append(pill("其他媒体未提取 " + s.other_media, "warn"));
+  button.append(main, tags);
+  button.onclick = () => openChat(index);
+  return button;
+}
+function matchesCheckFilter(chat) {
+  if (checkFilter === "active") return chat.messages.length > 0;
+  if (checkFilter === "empty") return chat.messages.length === 0;
+  if (checkFilter === "attention") return needsAttention(chat);
+  return true;
+}
+function renderCheckList() {
+  const box = byId("overview-list");
+  box.replaceChildren();
+  const fragment = document.createDocumentFragment();
+  let count = 0;
+  chats.forEach((chat, index) => {
+    if (!matchesCheckFilter(chat)) return;
+    fragment.append(checkRow(index));
+    count++;
+  });
+  box.append(fragment);
+  byId("overview-empty").hidden = count > 0;
+}
+function initCheckFilters() {
+  const counts = {all: totals.chats, active: totals.active, empty: totals.empty,
+                  attention: chats.filter(needsAttention).length};
+  const labels = {all: "全部", active: "有消息", empty: "无消息", attention: "需留意"};
+  for (const button of byId("check-filters").querySelectorAll("button")) {
+    const key = button.dataset.check;
+    button.textContent = labels[key] + " " + counts[key];
+    button.classList.toggle("selected", key === checkFilter);
+    button.onclick = () => {
+      checkFilter = key;
+      for (const other of byId("check-filters").querySelectorAll("button")) other.classList.toggle("selected", other === button);
+      renderCheckList();
+    };
+  }
+}
+function setHash(key) {
+  try {
+    history.replaceState(null, "", key ? "#chat=" + encodeURIComponent(key) : location.pathname + location.search);
+  } catch (error) { /* 部分 file:// 环境不支持修改地址栏时保持当前状态即可 */ }
+}
+function showOverview() {
+  activeIndex = -1;
+  runtime = null;
+  overview.hidden = false;
+  chatView.hidden = true;
+  byId("overview-btn").classList.add("active");
+  for (const node of byId("chat-list").querySelectorAll(".chat-item")) node.classList.remove("active");
+  overview.scrollTop = 0;
+  setHash("");
+  if (isMobile()) overview.scrollIntoView({block: "start"});
+}
+
+/* 会话读取与筛选（与单会话离线网页保持同一行为） */
+function getRun(index) {
+  if (runs.has(index)) return runs.get(index);
+  const chat = chats[index];
+  const originals = new Map(), senders = new Map(), dates = new Map(), labels = new Set();
+  for (const row of chat.messages) {
+    if (row.server_id && row.server_id !== "0") originals.set(row.server_id, row);
+    if (row.kind !== "system") senders.set(row.author, row.display_sender);
+    const day = dayOf(row);
+    if (day && !dates.has(day)) dates.set(day, row);
+  }
+  for (const [id, name] of senders) {
+    let text = name;
+    for (let i = 2; labels.has(text); i++) text = name + "（" + i + "）";
+    labels.add(text);
+    senders.set(id, text);
+  }
+  const showNames = chat.group || senders.size > 2 || !chat.messages.some(row => row.mine);
+  const run = {chat, originals, senders, dates, showNames};
+  runs.set(index, run);
+  return run;
+}
+function link(value) {
+  if (!/^https?:\/\/[^\s/\\?#]/i.test(value) || /[\s\x00-\x1f\x7f<>"\\]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol) || !url.hostname) return null;
+    const a = label("", value, "a");
+    a.href = url.href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  } catch { return null; }
+}
+function body(text) {
+  const value = String(text ?? "");
+  const node = element("div", "body");
+  let offset = 0;
+  for (const match of value.matchAll(/https?:\/\/[^\s<>"'，。！？；、（）【】“”]+/gi)) {
+    const target = match[0].replace(/[.,;!?)\]]+$/, "");
+    const a = link(target);
+    if (!a) continue;
+    if (match.index > offset) node.append(label("", value.slice(offset, match.index), "span"));
+    node.append(a);
+    offset = match.index + target.length;
+  }
+  if (!offset) marked(node, value);
+  else if (offset < value.length) node.append(label("", value.slice(offset), "span"));
+  return node;
+}
+function quote(ref) {
+  const prefix = ref.display_sender === "引用来源未知" ? "" : "引用 ";
+  const target = runtime.originals.get(ref.svrid);
+  const block = label("quote", prefix + ref.display_sender + "：" + ref.content, target ? "button" : "div");
+  if (target) {
+    if (block.tagName === "BUTTON") block.type = "button";
+    block.dataset.targetSvrid = ref.svrid;
+    block.title = "跳转到原消息";
+    block.onclick = () => locate(target);
+  }
+  return block;
+}
+zoom.onclick = () => { zoom.textContent = stage.classList.toggle("actual") ? "适配窗口" : "原比例"; };
+byId("close").onclick = () => lightbox.close();
+lightbox.onclick = event => { if (event.target === stage || event.target === lightbox) lightbox.close(); };
+lightbox.onclose = () => stage.replaceChildren();
+function picture(row) {
+  const path = row.relative_path;
+  if (!path || !/^[A-Za-z0-9%._~-]+\/images\/[0-9]{4,}_[a-f0-9]{12}\.(jpg|png|gif|webp)$/.test(path)) {
+    return label("placeholder", row.content);
+  }
+  const button = element("button", "photo");
+  button.type = "button";
+  const img = element("img");
+  img.loading = "lazy";
+  img.alt = row.content;
+  img.onerror = () => {
+    unreadable.add(path);
+    byId("unavailable").textContent = "打开网页后发现 " + unreadable.size + " 个图片文件无法显示，请检查导出文件夹是否完整。";
+    button.replaceWith(element("div", "placeholder", "[图片无法显示]"));
+  };
+  img.src = path;
+  button.append(img, label("caption", row.content, "span"));
+  button.onclick = () => {
+    const full = element("img");
+    full.alt = row.content;
+    full.src = path;
+    stage.classList.remove("actual");
+    zoom.textContent = "原比例";
+    stage.replaceChildren(full);
+    lightbox.showModal();
+  };
+  return button;
+}
+function mediaSize(value) {
+  const n = Number(value || 0);
+  if (n >= 1048576) return (n / 1048576).toFixed(2) + " MiB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " KiB";
+  return n + " B";
+}
+function mediaStatus(m) {
+  if (m.archive_status === "saved") {
+    if (m.kind === "file") return "已保存 · 可下载";
+    if (m.playback_status === "playable") return "已保存 · 可播放";
+    if (m.playback_status === "not_generated") return "已保存 · 播放副本未生成";
+    if (m.playback_status === "failed") return "已保存 · 播放副本生成失败";
+    return "已保存 · 暂不支持内播";
+  }
+  if (m.archive_status === "missing") return "本机来源缺失";
+  if (m.archive_status === "review") return "待核对（未自动挂接）";
+  if (m.archive_status === "not_requested") return "未请求归档";
+  return "归档失败";
+}
+function bindMedia(el) {
+  el.addEventListener("play", () => {
+    document.querySelectorAll("audio,video").forEach(other => {
+      if (other !== el && !other.paused) other.pause();
+    });
+  });
+  el.addEventListener("error", () => { window.__probeErrors.push((el.id || "media") + ":media_error"); });
+}
+function mediaBlock(row) {
+  const box = element("div", "media-list");
+  for (const m of row.media || []) {
+    const item = element("div", "media-item");
+    item.dataset.kind = m.kind;
+    item.dataset.id = m.id;
+    const head = element("div", "media-head");
+    head.append(element("strong", "", m.original_name || (m.kind === "voice" ? "语音" : m.kind === "video" ? "视频" : "文件")));
+    const meta = [m.kind === "voice" ? "语音" : m.kind === "video" ? "视频" : "文件", mediaSize(m.bytes)];
+    if (m.duration_ms) meta.push((m.duration_ms / 1000).toFixed(1) + " 秒");
+    if (m.container) meta.push(m.container);
+    if (m.sha256) meta.push("SHA " + m.sha256.slice(0, 8));
+    head.append(element("span", "media-meta", meta.join(" · ")));
+    item.append(head);
+    item.append(element("div", "media-status " + (m.archive_status === "saved" ? "ok" : "warn"), mediaStatus(m)));
+    if (m.archive_status === "saved" && m.kind !== "file" && m.playback_status === "playable" && m.playback_path) {
+      const el = element(m.kind === "voice" ? "audio" : "video");
+      el.id = m.kind + "-" + m.id;
+      el.controls = true;
+      el.preload = "none";
+      el.src = m.playback_path;
+      el.dataset.kind = m.kind;
+      el.dataset.id = m.id;
+      bindMedia(el);
+      item.append(el);
+      const actions = element("div", "media-actions");
+      const play = element("button", "", "播放");
+      play.type = "button";
+      play.onclick = () => { const p = el.play(); if (p && p.catch) p.catch(e => window.__probeErrors.push("play:" + e.name)); };
+      const pause = element("button", "", "暂停");
+      pause.type = "button";
+      pause.onclick = () => el.pause();
+      actions.append(play, pause);
+      if (m.download_path) {
+        const a = element("a", "", "下载原件");
+        a.href = m.download_path;
+        a.download = m.original_name || "";
+        actions.append(a);
+      }
+      item.append(actions);
+    } else if (m.archive_status === "saved" && m.kind === "file") {
+      const actions = element("div", "media-actions media-file");
+      if (m.download_path) {
+        const a = element("a", "", "下载 " + (m.original_name || "附件"));
+        a.href = m.download_path;
+        a.download = m.original_name || "";
+        actions.append(a);
+      }
+      const copy = element("button", "", "复制文件名");
+      copy.type = "button";
+      copy.onclick = async () => {
+        try { await navigator.clipboard.writeText(m.original_name || ""); copy.textContent = "已复制"; }
+        catch { copy.textContent = "请手动复制"; }
+      };
+      actions.append(copy);
+      item.append(actions);
+    } else if (m.archive_status === "saved" && m.download_path) {
+      const actions = element("div", "media-actions");
+      const a = element("a", "", "下载原件");
+      a.href = m.download_path;
+      a.download = m.original_name || "";
+      actions.append(a);
+      item.append(actions);
+    }
+    box.append(item);
+  }
+  return box;
+}
+function forward(card, row) {
+  const entries = row.forwarded_messages;
+  let first = "", last = "";
+  for (const item of entries) {
+    const day = dayOf(item);
+    if (day && (!first || day < first)) first = day;
+    if (day > last) last = day;
+  }
+  const range = first === last ? first : first + " 至 " + last;
+  card.append(label("card-title", row.content), element("div", "detail", "合并转发 · " + entries.length + " 条原始消息"));
+  if (range) card.append(element("div", "detail", range));
+  if (!entries.length) return;
+  const toggle = element("button", "toggle"), items = element("div");
+  toggle.type = "button";
+  card.append(toggle, items);
+  function expand(open) {
+    card.classList.toggle("open", open);
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? "收起" : "展开 " + entries.length + " 条";
+    items.hidden = !open;
+    if (!open || items.childElementCount) return;
+    for (const item of entries) {
+      const entry = element("div", "entry");
+      entry.append(label("detail", [timeOf(item), item.display_sender, item.type].filter(Boolean).join(" · ")), body(item.content));
+      if (item.reference) entry.append(quote(item.reference));
+      items.append(entry);
+    }
+  }
+  toggle.onclick = () => expand(items.hidden);
+  expand(Boolean(keyword && entries.some(matches)));
+}
+function share(card, row) {
+  card.append(label("detail", row.type));
+  if (row.content) card.append(label("card-title", row.content));
+  if (row.description) card.append(label("body", row.description));
+  if (row.source) card.append(label("detail", "来源：" + row.source));
+  const a = link(row.url);
+  if (a) card.append(a);
+}
+function needsStamp(row, previous) {
+  return Boolean(row.time) && (!previous?.time || dayOf(row) !== dayOf(previous)
+    || Date.parse(row.time) - Date.parse(previous.time) >= 300000);
+}
+function message(row, previous) {
+  const wrapper = element("div", "message");
+  if (needsStamp(row, previous)) wrapper.append(element("div", "stamp", timeOf(row).slice(0, 16)));
+  if (row.kind === "system") {
+    const notice = body(row.content);
+    notice.className = "system";
+    wrapper.append(notice);
+    return wrapper;
+  }
+  const line = element("div", row.mine ? "row mine" : "row");
+  if (runtime.showNames) line.append(element("div", "sender", runtime.senders.get(row.author) || row.display_sender || ""));
+  const bubble = element("div", "bubble");
+  bubble.title = timeOf(row);
+  if (row.kind === "forward" || row.kind === "card") {
+    if (!(row.media && row.media.length)) bubble.classList.add("card");
+    if (row.kind === "forward") forward(bubble, row);
+    else if (row.media && row.media.length) bubble.append(mediaBlock(row));
+    else share(bubble, row);
+  } else if (row.kind === "image") bubble.append(picture(row));
+  else if (row.media && row.media.length) bubble.append(mediaBlock(row));
+  else bubble.append(body(row.content));
+  if (row.reference) bubble.append(quote(row.reference));
+  line.append(bubble);
+  wrapper.append(line);
+  return wrapper;
+}
+function appendUntil(limit) {
+  const fragment = document.createDocumentFragment();
+  while (rendered < results.length && rendered < limit) {
+    fragment.append(message(results[rendered], rendered === start ? null : results[rendered - 1]));
+    rendered++;
+  }
+  list.append(fragment);
+  const remaining = results.length - rendered;
+  byId("earlier").hidden = !start;
+  byId("earlier").textContent = "加载更早消息（剩余 " + start + " 条）";
+  byId("chat-footer").hidden = !remaining && !start;
+  byId("more").hidden = !remaining;
+  byId("more").textContent = "加载更多（剩余 " + remaining + " 条）";
+}
+function renderRange(first, end) {
+  start = rendered = first;
+  list.replaceChildren();
+  appendUntil(end);
+}
+function matchesTerm(row, term) {
+  const fields = [row.content, row.reference?.display_sender, row.reference?.content];
+  if (row.kind === "card") fields.push(row.type, row.description, row.source, row.url);
+  if (!row.kind) fields.push(row.display_sender, row.type);
+  if (row.media) for (const m of row.media) fields.push(m.original_name, m.kind, m.container, m.archive_status, m.playback_status);
+  return fields.some(value => value && String(value).toLowerCase().includes(term))
+    || row.forwarded_messages?.some(entry => matchesTerm(entry, term));
+}
+function matches(row) { return terms.length > 0 && terms.every(term => matchesTerm(row, term)); }
+function countHits() {
+  const position = current < 0 ? "" : (current + 1) + "/";
+  hits.textContent = keyword ? position + results.length + " 条" : "";
+  byId("prev").disabled = byId("next").disabled = !keyword || !results.length;
+}
+function filter() {
+  if (!runtime) return;
+  date.value = "";
+  keyword = query.value.trim().toLowerCase();
+  terms = keyword ? keyword.split(/\s+/).filter(Boolean) : [];
+  highlight = terms.length ? new RegExp(terms.map(escapeRegExp).join("|"), "gi") : null;
+  const author = sender.value, type = kind.value, media = mediaKind.value;
+  const source = runtime.chat.messages;
+  results = source.filter(row => (!author || row.author === Number(author))
+    && (!type || row.kind === type) && (!media || (row.media || []).some(m => m.kind === media))
+    && (!keyword || matches(row)));
+  current = -1;
+  countHits();
+  byId("empty").hidden = results.length > 0;
+  byId("empty").textContent = source.length ? "没有符合筛选条件的消息" : "该会话在这个时间段没有消息";
+  renderRange(0, pageSize);
+  messagesWrap.scrollTop = 0;
+}
+function reset() {
+  query.value = sender.value = kind.value = mediaKind.value = "";
+  filter();
+}
+function jump(index) {
+  if (index < 0 || index >= results.length) return;
+  if (index < start || index >= rendered) {
+    const page = Math.floor(index / pageSize) * pageSize;
+    renderRange(Math.max(0, page - pageSize), page + pageSize);
+  }
+  const target = list.children[index - start]?.querySelector(".bubble, .system");
+  if (!target) return;
+  activeNode?.classList.remove("located");
+  clearTimeout(jumpTimer);
+  activeNode = target;
+  target.classList.add("located");
+  jumpTimer = setTimeout(() => target.classList.remove("located"), 1800);
+  if (isMobile()) {
+    const bar = byId("chat-toolbar").offsetHeight;
+    const top = target.getBoundingClientRect().top + window.scrollY - bar - 18;
+    window.scrollTo({top: Math.max(0, top), behavior: "smooth"});
+  } else {
+    const top = target.getBoundingClientRect().top - messagesWrap.getBoundingClientRect().top + messagesWrap.scrollTop;
+    const margin = Math.max(18, (messagesWrap.clientHeight - target.offsetHeight) / 2);
+    messagesWrap.scrollTo({top: Math.max(0, top - margin), behavior: "smooth"});
+  }
+  if (keyword) {
+    current = index;
+    countHits();
+  }
+}
+function locate(row) {
+  if (!results.includes(row)) reset();
+  jump(results.indexOf(row));
+}
+function step(direction) {
+  if (!keyword || !results.length) return;
+  const from = current === -1 && direction < 0 ? 0 : current;
+  jump((from + direction + results.length) % results.length);
+}
+byId("earlier").onclick = () => {
+  const first = Math.max(0, start - pageSize);
+  const anchor = list.firstElementChild;
+  const top = anchor.getBoundingClientRect().top - messagesWrap.getBoundingClientRect().top + messagesWrap.scrollTop;
+  const fragment = document.createDocumentFragment();
+  for (let i = first; i < start; i++) fragment.append(message(results[i], i === first ? null : results[i - 1]));
+  if (!needsStamp(results[start], results[start - 1])) anchor.querySelector(".stamp")?.remove();
+  list.prepend(fragment);
+  start = first;
+  appendUntil(rendered);
+  messagesWrap.scrollTop += anchor.getBoundingClientRect().top - messagesWrap.getBoundingClientRect().top - top;
+};
+byId("more").onclick = () => appendUntil(rendered + pageSize);
+byId("all").onclick = () => { if (start) renderRange(0, results.length); else appendUntil(results.length); };
+
+function fillBadges(chat) {
+  const box = byId("chat-badges");
+  box.replaceChildren();
+  const v = validationInfo(chat.validation);
+  box.append(pill(v.label, v.cls));
+  const c = completenessInfo(chat.completeness);
+  if (c) box.append(pill(c.label, c.cls));
+  const s = chat.stats;
+  if (s.other_media) box.append(pill("其他媒体未提取 " + s.other_media + " 条", "warn"));
+  if (s.images_total && s.images_available < s.images_total) box.append(pill("图片无法显示 " + (s.images_total - s.images_available) + " 张", "warn"));
+}
+function openChat(index, options = {}) {
+  if (!Number.isInteger(index) || index < 0 || index >= chats.length) return;
+  activeIndex = index;
+  runtime = getRun(index);
+  const chat = chats[index];
+  overview.hidden = true;
+  chatView.hidden = false;
+  byId("overview-btn").classList.remove("active");
+  for (const node of byId("chat-list").querySelectorAll(".chat-item")) {
+    node.classList.toggle("active", Number(node.dataset.index) === index);
+  }
+  byId("chat-title").textContent = chat.title;
+  byId("chat-summary").textContent = chat.summary;
+  byId("chat-range").textContent = chat.range;
+  byId("chat-range").hidden = !chat.range;
+  fillBadges(chat);
+  byId("unavailable").textContent = "";
+  unreadable = new Set();
+  fillSelect(sender, "全部发言人", [...runtime.senders]);
+  fillSelect(date, "跳转日期", [...runtime.dates.keys()].map(day => [day, day]));
+  kind.value = "";
+  mediaKind.value = "";
+  query.value = options.query || "";
+  filter();
+  messagesWrap.scrollTop = 0;
+  const hasFocus = options.focus && chat.messages.includes(options.focus);
+  if (!hasFocus && isMobile()) chatView.scrollIntoView({block: "start"});
+  if (hasFocus) locate(options.focus);
+  setHash(chat.key);
+}
+query.oninput = sender.onchange = kind.onchange = mediaKind.onchange = filter;
+query.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) step(event.shiftKey ? -1 : 1); };
+date.onchange = () => {
+  if (!runtime) return;
+  const day = date.value;
+  if (day) locate(results.find(row => dayOf(row) === day) || runtime.dates.get(day));
+  date.value = day;
+};
+byId("next").onclick = () => step(1);
+byId("prev").onclick = () => step(-1);
+byId("reset").onclick = reset;
+byId("overview-btn").onclick = showOverview;
+byId("back").onclick = showOverview;
+
+/* 全局搜索：跨会话查找消息，点击结果打开对应会话并定位 */
+function snippet(row, ts) {
+  const fields = [row.content, row.reference?.content, row.reference?.display_sender,
+                  ...(row.forwarded_messages || []).map(entry => entry.content),
+                  ...(row.media || []).map(media => media.original_name)];
+  if (row.kind === "card") fields.push(row.description, row.source, row.url);
+  const text = fields.map(value => value == null ? "" : String(value))
+    .find(value => value && ts.some(term => value.toLowerCase().includes(term))) || String(row.content ?? "");
+  const lower = text.toLowerCase();
+  let index = -1;
+  for (const term of ts) {
+    const at = lower.indexOf(term);
+    if (at >= 0 && (index < 0 || at < index)) index = at;
+  }
+  if (index < 0) return text.slice(0, 140);
+  const begin = Math.max(0, index - 32), end = Math.min(text.length, index + 110);
+  return (begin ? "…" : "") + text.slice(begin, end) + (end < text.length ? "…" : "");
+}
+function runGlobalSearch() {
+  const raw = globalQuery.value.trim();
+  const ts = raw.toLowerCase().split(/\s+/).filter(Boolean);
+  const hasQuery = ts.length > 0;
+  globalClear.hidden = !raw;
+  byId("side-nav").hidden = hasQuery;
+  byId("global-results").hidden = !hasQuery;
+  if (!hasQuery) {
+    byId("global-hits").replaceChildren();
+    byId("global-summary").textContent = "";
+    return;
+  }
+  const matches = [];
+  chats.forEach((chat, index) => {
+    for (const row of chat.messages) {
+      if (ts.every(term => matchesTerm(row, term))) matches.push({index, row});
+    }
+  });
+  const cap = 200;
+  const pattern = new RegExp(ts.map(escapeRegExp).join("|"), "gi");
+  const box = byId("global-hits");
+  box.replaceChildren();
+  const fragment = document.createDocumentFragment();
+  for (const hit of matches.slice(0, cap)) {
+    const chat = chats[hit.index], row = hit.row;
+    const button = element("button", "hit");
+    button.type = "button";
+    button.title = "打开并定位到这条消息";
+    const top = element("span", "hit-chat");
+    top.append(element("span", "", chat.title), element("span", "", timeOf(row).slice(0, 16)));
+    const text = element("span", "hit-text");
+    paint(text, snippet(row, ts), pattern);
+    button.append(top, text);
+    button.onclick = () => openChat(hit.index, {query: raw, focus: row});
+    fragment.append(button);
+  }
+  box.append(fragment);
+  byId("global-summary").textContent = matches.length
+    ? "找到 " + matches.length + " 条消息，来自 " + new Set(matches.map(hit => hit.index)).size + " 个会话"
+      + (matches.length > cap ? "（仅显示前 " + cap + " 条）" : "")
+    : "没有找到匹配的消息";
+}
+globalQuery.oninput = () => { clearTimeout(globalTimer); globalTimer = setTimeout(runGlobalSearch, 120); };
+globalQuery.onkeydown = event => {
+  if (event.key === "Enter" && !event.isComposing) { clearTimeout(globalTimer); runGlobalSearch(); }
+  if (event.key === "Escape") { globalQuery.value = ""; runGlobalSearch(); }
+};
+globalClear.onclick = () => { globalQuery.value = ""; runGlobalSearch(); globalQuery.focus(); };
+
+function initialChatIndex() {
+  const raw = location.hash || "";
+  if (!raw.startsWith("#chat=")) return -1;
+  let key = "";
+  try { key = decodeURIComponent(raw.slice(6)); } catch { return -1; }
+  return chats.findIndex(chat => chat.key === key);
+}
+byId("generated").textContent = DATA.generated_at
+  ? "生成于 " + DATA.generated_at.replace("T", " ").replace(/\+08:00$/, "") : "";
+renderTotals();
+renderSidebar();
+initCheckFilters();
+renderCheckList();
+const initialQuery = new URLSearchParams(location.search).get("q") || "";
+if (initialQuery) globalQuery.value = initialQuery;
+runGlobalSearch();
+const initialIndex = initialChatIndex();
+if (initialIndex >= 0) openChat(initialIndex);
+else showOverview();
+window.addEventListener("hashchange", () => {
+  const index = initialChatIndex();
+  if (index >= 0) openChat(index);
+  else showOverview();
+});
+</script>
+</body>
+</html>

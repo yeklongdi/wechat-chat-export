@@ -57,12 +57,24 @@ git pull --ff-only origin main
 
 v3.1.1 可直接将旧版 JSON 中的通话、名片和位置消息转成可读摘要。通话优先显示微信原有的时长或接听状态，无法解析时显示“[通话记录]”。在消息类型中选择“通话”即可筛选。没有录音，也不会从内部编号猜测语音或视频类型。旧网页请用原 JSON 重新生成，建议用 `--output` 指定新文件名。原 JSON 和 TXT 仍保留原内容，分享前请检查隐私信息。
 
-导出时传 `--html`，每个会话在原私有目录内多生成一份 `聊天记录.html`，命令返回对应的 `html_file`。省略时仍只生成原来的三份文件。可同时请求普通图片，和 `--list-chats` 同用会在读取前退出，退出码为 2。
+导出时传 `--html`，每个会话在原私有目录内多生成一份 `聊天记录.html`，命令返回对应的 `html_file`；同时在 `--output-root` 生成或更新一个 `全部聊天.html` 总览，所有会话都在同一个网页中查看和检查（命令顶层返回 `overview_file`）。省略 `--html` 时仍只生成原来的三份文件。可同时请求普通图片，和 `--list-chats` 同用会在读取前退出，退出码为 2。
 
 ```powershell
 & $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60 --html
 & $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60 --include-images --html
 ```
+
+### 全部聊天单页总览（v5.3.1）
+
+`全部聊天.html` 位于导出根目录（默认 `%USERPROFILE%\Documents\WeChat Exports`），汇总该根目录下所有含 `聊天记录.json` 的直接子目录。左侧列出会话（无消息会话折叠在后），顶部搜索框跨全部会话搜索并定位消息；「导出检查」列出会话条数、校验状态、完整度、图片可用情况和其他未提取媒体；打开会话后保留单会话页的搜索、发言人/类型/媒体筛选、日期跳转、引用定位、图片放大与媒体播放。用 `#chat=<导出目录名>` 可直接打开某个会话。详细使用见[在浏览器里离线阅读](getting-started.md#在浏览器里离线阅读)。
+
+已有导出可离线重建总览，只需 Python 3.11+ 标准库和 Skill 自带文件：
+
+```powershell
+python -B scripts/render_overview.py "$env:USERPROFILE\Documents\WeChat Exports"
+```
+
+默认写入导出根目录的 `全部聊天.html` 并原子替换；`--output` 只允许导出根目录内的路径。脚本只读各导出目录中的 JSON 与 `验证报告.json`，跳过损坏或不安全目录并在 `skipped` 中报告，不读取微信、不修改导出、不访问网络。成功输出 `status=complete`、`overview_file`、`chat_count`、`nonempty_chats`、`empty_chats`、`message_count`、`html_bytes`、`html_sha256`、`skipped`；找不到导出时 `error_code=no_exports`，其他失败为 `overview_failed`，退出码 1。总览含全部聊天明文并内嵌脚本与样式，使用严格 CSP，不加载外部资源；移动或分享时连同整个导出根目录一起保管。`验证报告.json` 仍只记录每个会话导出的回读结果与 `html_exported`，不把总览页写入单会话报告。
 
 已有记录可在 Skill 根目录单独转换，目录输入会自动查找 `聊天记录.json`。该入口只需 Python 3.11+ 标准库和 Skill 自带文件，无需初始化实时导出环境，不读取微信进程或数据库，不访问网络。
 
