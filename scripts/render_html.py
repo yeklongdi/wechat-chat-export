@@ -12,14 +12,15 @@ import sys
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
-from export_paths import IMAGE_PATH, safe_path
+from export_paths import IMAGE_PATH, resource_file, safe_path
 from message_display import readable
 
-TEMPLATE = Path(__file__).with_name("viewer.html")
-CSP = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">"""
+TEMPLATE = resource_file("viewer.html")
+CSP = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; media-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">"""
 DATA_TAG = '<script id="chat-data" type="application/json">'
 SCRIPT_ESCAPES = str.maketrans({c: f"\\u{ord(c):04x}" for c in "<>&\u2028\u2029"})
 SHANGHAI = timezone(timedelta(hours=8))
+MEDIA_PATH_RE = re.compile(r"^media/(voice|video|files)/[^/\\]+$")
 
 
 def _text(value) -> str:
@@ -79,6 +80,53 @@ def _image(info: dict, base_dir: Path | None) -> dict:
     return {"content": "[图片(本地缺失)]" if status == "missing" else "[图片]"}
 
 
+def _media_available(relative: str, base_dir: Path | None) -> bool:
+    if not isinstance(relative, str) or not MEDIA_PATH_RE.fullmatch(relative):
+        return False
+    if base_dir is None:
+        return True
+    path = base_dir / relative
+    try:
+        return safe_path(base_dir, path) and path.is_file()
+    except OSError:
+        return False
+
+
+def _media_entry(info: dict, base_dir: Path | None) -> dict | None:
+    if not isinstance(info, dict):
+        return None
+    kind = _text(info.get("kind"))
+    if kind not in {"voice", "video", "file"}:
+        return None
+    status = _text(info.get("archive_status"))
+    if status not in {"saved", "missing", "failed", "review", "not_requested"}:
+        status = "failed"
+    playback = _text(info.get("playback_status"))
+    if playback not in {"not_applicable", "playable", "not_generated", "unsupported", "failed", "missing"}:
+        playback = "missing"
+    download = _text(info.get("download_path"))
+    play = _text(info.get("playback_path"))
+    if status != "saved" or not _media_available(download, base_dir):
+        download = ""
+    if playback != "playable" or not _media_available(play, base_dir):
+        play = ""
+    try:
+        size = int(info.get("bytes") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    duration = info.get("duration_ms")
+    if not isinstance(duration, int) or isinstance(duration, bool) or duration < 0:
+        duration = None
+    return {
+        "id": _text(info.get("id")), "kind": kind,
+        "original_name": _text(info.get("original_name")), "archive_status": status,
+        "reason": _text(info.get("reason")), "bytes": max(0, size),
+        "duration_ms": duration, "sha256": _text(info.get("sha256")),
+        "container": _text(info.get("container")), "playback_status": playback,
+        "download_path": download, "playback_path": play,
+    }
+
+
 def _entry(item: dict, base_dir: Path | None, *, forwarded=False) -> dict:
     """只投影阅读所需字段，避免带入传输信息、原始卡片摘要或未经校验的图片标注。"""
     _object(item)
@@ -104,6 +152,12 @@ def _entry(item: dict, base_dir: Path | None, *, forwarded=False) -> dict:
         return row
 
     row["server_id"] = _text(item.get("server_id"))
+    raw_media = item.get("media")
+    if isinstance(raw_media, list):
+        media = [_media_entry(entry, base_dir) for entry in raw_media]
+        media = [entry for entry in media if entry is not None]
+        if media:
+            row["media"] = media
     card = _object(item.get("app_message", {}))
     role = _text(item.get("sender_role"))
     # 旧版记录只凭昵称不能区分本人和同名联系人，系统记录仍可按消息类型识别。
@@ -145,6 +199,13 @@ def _overview(meta: dict, rows: list[dict]) -> str:
         total = archive.get("image_total", 0)
         if total:
             parts.append(f"可用图片 {archive.get('image_available', 0)}/{total}")
+        media_total = archive.get("media_total", 0)
+        if media_total:
+            parts.append(f"媒体已存 {archive.get('media_saved', 0)}/{media_total}")
+            problems = (archive.get("media_missing", 0) + archive.get("media_failed", 0)
+                        + archive.get("media_review", 0))
+            if problems:
+                parts.append(f"媒体待处理 {problems}")
         pending = archive.get("pending_conflicts", 0)
         if pending:
             parts.append(f"待核对 {pending} 条")
@@ -196,6 +257,9 @@ def _archive_line(meta: dict) -> str:
     unresolved = archive.get("unresolved_reference_count", 0)
     if unresolved:
         parts.append(f"未确认引用 {unresolved} 条")
+    media_total = archive.get("media_total", 0)
+    if media_total:
+        parts.append(f"媒体已存 {archive.get('media_saved', 0)}/{media_total}")
     return " · ".join(parts)
 
 

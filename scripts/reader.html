@@ -2,7 +2,8 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,">
 <meta http-equiv="x-dns-prefetch-control" content="off">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -105,6 +106,14 @@ main { padding: 22px 0 48px; }
 .image-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .image-card .cap { padding: 7px 9px; font-size: 11px; color: var(--muted); line-height: 1.5; }
 .image-card .cap strong { display: block; color: #344054; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.media-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.media-card .media-title { font-weight: 600; color: #344054; overflow-wrap: anywhere; }
+.media-card .media-meta { font-size: 12px; color: var(--muted); line-height: 1.6; }
+.media-card audio, .media-card video { width: 100%; max-width: 100%; display: block; }
+.media-card video { max-height: 240px; background: #111; border-radius: 6px; }
+.media-card .media-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+.media-card .media-actions a { color: #087a4a; }
 .stats-overview { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
 .stat-box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; min-width: 0; }
 .stat-box .label { color: var(--muted); font-size: 11px; }
@@ -170,6 +179,7 @@ dialog#lightbox[open] { display: flex; flex-direction: column; }
     <nav class="nav" aria-label="主导航">
       <a data-route="/" href="/">会话</a>
       <a data-route="/images" href="/images">图片</a>
+      <a data-route="/media" href="/media">媒体</a>
       <a data-route="/stats" href="/stats">统计</a>
     </nav>
   </div>
@@ -203,6 +213,9 @@ dialog#lightbox[open] { display: flex; flex-direction: column; }
           <label>结束 <input id="search-end" type="date"></label>
           <label>分类 <select id="search-category"><option value="">全部分类</option></select></label>
           <label>标签 <select id="search-tag"><option value="">全部标签</option></select></label>
+          <label>范围 <select id="search-source"><option value="all">原文与转写</option><option value="original">仅原文</option><option value="transcript">仅转写</option></select></label>
+          <label>媒体 <select id="search-media-kind"><option value="">全部媒体</option><option value="voice">语音</option><option value="video">视频</option><option value="file">文件</option></select></label>
+          <label>媒体状态 <select id="search-media-status"><option value="">全部状态</option><option value="saved">已保存</option><option value="missing">缺失</option><option value="failed">失败</option><option value="review">待核对</option><option value="playable">可播放</option><option value="unsupported">不支持内播</option></select></label>
         </div>
       </form>
       <div id="search-section" hidden>
@@ -244,6 +257,25 @@ dialog#lightbox[open] { display: flex; flex-direction: column; }
     </div>
   </section>
 
+  <section id="media-view" hidden>
+    <div class="hero"><div><h2>语音、视频与文件</h2><p>只列出已归档媒体引用；原件缺失、失败或待核对会明确标注，不伪造播放地址。</p></div></div>
+    <div class="panel">
+      <div class="image-filters">
+        <label>会话 <select id="media-chat"><option value="">全部会话</option></select></label>
+        <label>类型 <select id="media-kind"><option value="">全部</option><option value="voice">语音</option><option value="video">视频</option><option value="file">文件</option></select></label>
+        <label>状态 <select id="media-status"><option value="">全部</option><option value="saved">已保存</option><option value="missing">缺失</option><option value="failed">失败</option><option value="review">待核对</option><option value="playable">可播放</option><option value="unsupported">不支持内播</option></select></label>
+        <label>文件名 <input id="media-q" type="search" placeholder="按文件名查找" maxlength="120"></label>
+        <label>开始 <input id="media-start" type="date"></label>
+        <label>结束 <input id="media-end" type="date"></label>
+        <button class="btn" id="media-reset">重置</button>
+      </div>
+      <div class="search-summary"><span id="media-summary"></span></div>
+      <div id="media-grid" class="media-grid"></div>
+      <div id="media-empty" class="empty" hidden><strong>没有符合条件的媒体</strong><span>可能尚未归档媒体，或当前筛选没有匹配项。</span></div>
+      <div class="pager"><button class="btn" id="media-more" hidden>加载更多</button></div>
+    </div>
+  </section>
+
   <section id="stats-view" hidden>
     <div class="hero"><div><h2>统计</h2><p>资料库概览与单会话趋势；按需从本地 SQLite 聚合，不改变任何数据。</p></div></div>
     <div class="stats-chat-select"><label for="stats-chat">查看</label><select id="stats-chat"><option value="">资料库概览</option></select><span id="stats-hint"></span></div>
@@ -265,12 +297,13 @@ dialog#lightbox[open] { display: flex; flex-direction: column; }
 const byId = id => document.getElementById(id);
 const token = new URLSearchParams(location.search).get("token") || "";
 const path = location.pathname.replace(/\/+$/, "") || "/";
-const view = path === "/images" ? "images" : path === "/stats" ? "stats" : "home";
+const view = path === "/images" ? "images" : path === "/media" ? "media" : path === "/stats" ? "stats" : "home";
 const state = {meta: null, allChats: [], homeCategory: "all", homeTag: "", homeSort: "recent",
-  search: {q: "", chat: "", sender: "", type: "", start: "", end: "", category: "", tag: "", offset: 0, limit: 20, total: 0},
-  images: {chat: "", start: "", end: "", variant: "all", page: 1, limit: 60, items: [], total: 0, hasMore: false}};
+  search: {q: "", chat: "", sender: "", type: "", start: "", end: "", category: "", tag: "", source: "all", mediaKind: "", mediaStatus: "", offset: 0, limit: 20, total: 0},
+  images: {chat: "", start: "", end: "", variant: "all", page: 1, limit: 60, items: [], total: 0, hasMore: false},
+  media: {chat: "", kind: "", status: "", q: "", start: "", end: "", page: 1, limit: 60, items: [], total: 0, hasMore: false}};
 const typeLabels = {text: "文字", image: "图片", quote: "引用", call: "通话", forward: "合并转发", card: "卡片与文件", system: "系统消息", other: "其他"};
-const fieldLabels = {content: "正文", reference_text: "引用", forward_text: "转发", card_text: "卡片", search: "相关内容"};
+const fieldLabels = {content: "正文", reference_text: "引用", forward_text: "转发", card_text: "卡片", media_text: "媒体", transcript_text: "转写", search: "相关内容"};
 
 function el(tag, cls = "", text = "") {
   const node = document.createElement(tag);
@@ -432,13 +465,15 @@ async function loadAllChats() {
     const entries = data.chats.map(chat => [chat.chat_id, chat.name]);
     addOptions(byId("search-chat"), entries, "全部会话");
     addOptions(byId("images-chat"), entries, "全部会话");
+    addOptions(byId("media-chat"), entries, "全部会话");
     addOptions(byId("stats-chat"), entries, "资料库概览");
   } catch (error) { showError(error); }
 }
 function searchParams() {
   const s = state.search;
   return {q: s.q, chat: s.chat, sender: s.sender, type: s.type, start: s.start, end: s.end,
-    category: s.category, tag: s.tag, limit: s.limit, offset: s.offset, sort: "relevance"};
+    category: s.category, tag: s.tag, source: s.source, media_kind: s.mediaKind,
+    media_status: s.mediaStatus, limit: s.limit, offset: s.offset, sort: "relevance"};
 }
 function renderSearchResults(data) {
   const section = byId("search-section");
@@ -471,6 +506,11 @@ function renderSearchResults(data) {
     const snippet = el("div", "result-snippet");
     snippet.append(highlight(result.snippet || "", terms));
     card.append(snippet);
+    if (result.transcript_snippet && result.matched_field !== "transcript_text") {
+      const transcript = el("div", "result-snippet");
+      transcript.append(el("strong", "", "转写："), highlight(result.transcript_snippet, terms));
+      card.append(transcript);
+    }
     const foot = el("div", "result-foot");
     foot.append(badge("命中" + (fieldLabels[result.matched_field] || "相关内容"), "blue"));
     const jump = el("a", "jump", "打开并定位原消息 →");
@@ -496,6 +536,9 @@ async function runSearch() {
   s.end = byId("search-end").value;
   s.category = byId("search-category").value;
   s.tag = byId("search-tag").value;
+  s.source = byId("search-source").value;
+  s.mediaKind = byId("search-media-kind").value;
+  s.mediaStatus = byId("search-media-status").value;
   if (!s.q) { byId("search-section").hidden = true; return; }
   const box = clear(byId("search-results"));
   box.append(el("div", "loading", "正在搜索…"));
@@ -503,8 +546,9 @@ async function runSearch() {
   catch (error) { clear(box); showError(error); }
 }
 function resetSearch() {
-  for (const id of ["search-q", "search-sender", "search-chat", "search-type", "search-start", "search-end", "search-category", "search-tag"]) byId(id).value = "";
-  state.search = {q: "", chat: "", sender: "", type: "", start: "", end: "", category: "", tag: "", offset: 0, limit: 20, total: 0};
+  for (const id of ["search-q", "search-sender", "search-chat", "search-type", "search-start", "search-end", "search-category", "search-tag", "search-media-kind", "search-media-status"]) byId(id).value = "";
+  byId("search-source").value = "all";
+  state.search = {q: "", chat: "", sender: "", type: "", start: "", end: "", category: "", tag: "", source: "all", mediaKind: "", mediaStatus: "", offset: 0, limit: 20, total: 0};
   byId("search-section").hidden = true;
 }
 
@@ -556,6 +600,75 @@ async function loadImages(reset = false) {
     byId("images-summary").textContent = "共 " + fmtNumber(data.total) + " 张可用图片" + (data.total ? "，已显示 " + fmtNumber(s.items.length) + " 张" : "");
     byId("images-empty").hidden = data.total > 0;
     byId("images-more").hidden = !data.has_more;
+  } catch (error) { showError(error); }
+}
+function mediaStatusText(item) {
+  if (item.archive_status === "saved") {
+    if (item.kind === "file") return "已保存 · 可下载";
+    if (item.playback_status === "playable") return "已保存 · 可播放";
+    if (item.playback_status === "not_generated") return "已保存 · 播放副本未生成";
+    if (item.playback_status === "failed") return "已保存 · 播放副本生成失败";
+    return "已保存 · 暂不支持内播";
+  }
+  if (item.archive_status === "missing") return "本机来源缺失";
+  if (item.archive_status === "review") return "待核对（未自动挂接）";
+  if (item.archive_status === "not_requested") return "未请求归档";
+  return "归档失败";
+}
+function renderMediaCards(items, append) {
+  const grid = byId("media-grid");
+  if (!append) clear(grid);
+  for (const item of items) {
+    const card = el("div", "media-card");
+    card.dataset.kind = item.kind;
+    card.append(el("div", "media-title", item.original_name || (item.kind === "voice" ? "语音" : item.kind === "video" ? "视频" : "文件")));
+    const meta = [item.chat, item.sender, fmtTime(item.time).slice(0, 16), fmtBytes(item.bytes)];
+    if (item.duration_ms) meta.push((item.duration_ms / 1000).toFixed(1) + " 秒");
+    if (item.container) meta.push(item.container);
+    card.append(el("div", "media-meta", meta.join(" · ")));
+    const status = el("div", "media-meta", mediaStatusText(item) + (item.reason ? "（" + item.reason + "）" : ""));
+    card.append(status);
+    if (item.archive_status === "saved" && item.kind !== "file" && item.playback_status === "playable" && item.playback_url) {
+      const media = el(item.kind === "voice" ? "audio" : "video");
+      media.controls = true; media.preload = "none"; media.src = item.playback_url;
+      media.dataset.kind = item.kind; media.dataset.id = item.message_media_id;
+      media.addEventListener("play", () => {
+        document.querySelectorAll("audio,video").forEach(other => { if (other !== media && !other.paused) other.pause(); });
+      });
+      card.append(media);
+    }
+    const actions = el("div", "media-actions");
+    if (item.download_url) {
+      const a = el("a", "", item.kind === "file" ? "下载附件" : "下载原件");
+      a.href = item.download_url;
+      actions.append(a);
+    }
+    const jump = el("a", "", "跳到原消息");
+    jump.href = chatUrl(item.chat_id, {focus: item.focus});
+    actions.append(jump);
+    card.append(actions);
+    grid.append(card);
+  }
+}
+async function loadMedia(reset = false) {
+  const s = state.media;
+  s.chat = byId("media-chat").value;
+  s.kind = byId("media-kind").value;
+  s.status = byId("media-status").value;
+  s.q = byId("media-q").value.trim();
+  s.start = byId("media-start").value;
+  s.end = byId("media-end").value;
+  if (reset) { s.page = 1; s.items = []; }
+  const grid = byId("media-grid");
+  if (reset) { clear(grid).append(el("div", "loading", "加载媒体…")); byId("media-empty").hidden = true; }
+  try {
+    const data = await api("/api/media", {chat: s.chat, kind: s.kind, status: s.status, q: s.q, start: s.start, end: s.end, page: s.page, limit: s.limit});
+    s.items = reset ? data.items : s.items.concat(data.items);
+    s.total = data.total; s.hasMore = data.has_more;
+    renderMediaCards(data.items, !reset);
+    byId("media-summary").textContent = "共 " + fmtNumber(data.total) + " 条媒体引用" + (data.total ? "，已显示 " + fmtNumber(s.items.length) + " 条" : "");
+    byId("media-empty").hidden = data.total > 0;
+    byId("media-more").hidden = !data.has_more;
   } catch (error) { showError(error); }
 }
 function renderBars(container, items, options = {}) {
@@ -676,6 +789,16 @@ async function initImages() {
     await loadImages(true);
   } catch (error) { showError(error); }
 }
+async function initMedia() {
+  try {
+    const meta = await api("/api/meta");
+    state.meta = meta;
+    byId("alias").textContent = meta.alias || "微信聊天资料库";
+    byId("subtitle").textContent = "本地只读阅读器 · " + meta.library_id;
+    await loadAllChats();
+    await loadMedia(true);
+  } catch (error) { showError(error); }
+}
 async function initStats() {
   try {
     const meta = await api("/api/meta");
@@ -696,6 +819,10 @@ byId("home-sort").onchange = () => { state.homeSort = byId("home-sort").value; l
 byId("images-chat").onchange = byId("images-start").onchange = byId("images-end").onchange = byId("images-variant").onchange = () => loadImages(true);
 byId("images-reset").onclick = () => { byId("images-chat").value = ""; byId("images-start").value = ""; byId("images-end").value = ""; byId("images-variant").value = "all"; loadImages(true); };
 byId("images-more").onclick = () => { state.images.page += 1; loadImages(false); };
+byId("media-chat").onchange = byId("media-kind").onchange = byId("media-status").onchange = byId("media-start").onchange = byId("media-end").onchange = () => loadMedia(true);
+byId("media-q").onkeydown = event => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); loadMedia(true); } };
+byId("media-reset").onclick = () => { byId("media-chat").value = ""; byId("media-kind").value = ""; byId("media-status").value = ""; byId("media-q").value = ""; byId("media-start").value = ""; byId("media-end").value = ""; loadMedia(true); };
+byId("media-more").onclick = () => { state.media.page += 1; loadMedia(false); };
 byId("stats-chat").onchange = loadStats;
 byId("lightbox-close").onclick = () => byId("lightbox").close();
 byId("lightbox").onclick = event => { if (event.target === byId("lightbox") || event.target.classList.contains("lightbox-stage")) byId("lightbox").close(); };
@@ -703,6 +830,7 @@ byId("lightbox").onclose = () => { byId("lightbox-img").removeAttribute("src"); 
 
 setActiveNav();
 if (view === "images") { byId("home-view").hidden = true; byId("images-view").hidden = false; initImages(); }
+else if (view === "media") { byId("home-view").hidden = true; byId("media-view").hidden = false; initMedia(); }
 else if (view === "stats") { byId("home-view").hidden = true; byId("stats-view").hidden = false; initStats(); }
 else { initHome(); }
 </script>

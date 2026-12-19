@@ -53,6 +53,9 @@ CHECK_LABELS = {
     "runs_sources": "任务与来源",
     "orphan_files": "孤立文件与临时文件",
     "space_recovery": "空间与恢复点",
+    "media_missing_failed": "媒体缺失、失败与待核对",
+    "media_objects": "媒体对象与播放副本",
+    "media_orphans": "孤立媒体对象与网页副本",
 }
 
 
@@ -295,6 +298,24 @@ def _page_issues(con, lib_dir, chat, pub) -> list[dict]:
                     add("page_image_mismatch", "error", path=_relative_display(lib_dir, path))
             except OSError:
                 add("page_image_missing", "error", path=_relative_display(lib_dir, path))
+    for item in web._page_media_rows(con, chat["id"]):
+        relative = item.get("relative_path")
+        expected_sha = item.get("sha256")
+        expected_bytes = item.get("bytes")
+        if (not isinstance(relative, str) or not web.MEDIA_PATH_RE.fullmatch(relative)
+                or not isinstance(expected_sha, str) or not SHA256_RE.fullmatch(expected_sha)
+                or not isinstance(expected_bytes, int) or isinstance(expected_bytes, bool)
+                or expected_bytes < 0):
+            add("page_media_manifest_invalid", "error")
+            continue
+        path = directory / relative
+        try:
+            if not safe_path(directory, path) or not path.is_file():
+                add("page_media_missing", "error", path=_relative_display(lib_dir, path))
+            elif path.stat().st_size != expected_bytes or web._file_sha(path) != expected_sha:
+                add("page_media_mismatch", "error", path=_relative_display(lib_dir, path))
+        except OSError:
+            add("page_media_missing", "error", path=_relative_display(lib_dir, path))
     return issues
 
 
@@ -355,7 +376,10 @@ def _check_format_version(info, *, details) -> dict:
         return _check("format_version", "info", 0,
                       f"资料库格式版本为 {version}（当前版本）", "")
     if version == 1:
-        return _check("format_version", "error", 1, "资料库格式版本为 1，需要迁移到格式 2",
+        return _check("format_version", "error", 1, "资料库格式版本为 1，需要迁移到格式 3",
+                      "先运行 archive.py migrate --dry-run 查看，再运行 archive.py migrate")
+    if version == 2:
+        return _check("format_version", "error", 1, "资料库格式版本为 2，需要迁移到格式 3",
                       "先运行 archive.py migrate --dry-run 查看，再运行 archive.py migrate")
     shown = version if version is not None else "未知"
     return _check("format_version", "error", 1, f"资料库格式版本不受支持（{shown}）",
@@ -601,6 +625,9 @@ def _check_orphan_objects(con, lib_dir, *, details) -> dict:
             if not path.is_file() or path.name.startswith(".tmp_"):
                 continue
             relative = path.relative_to(objects_root).as_posix()
+            # 媒体对象由 media_objects 单独校验，不计入图片对象的孤立告警。
+            if relative.startswith("media/"):
+                continue
             if relative in expected:
                 continue
             try:
@@ -983,6 +1010,153 @@ def _check_space_recovery(con, lib_dir, *, details) -> dict:
                   recovery_count=count)
 
 
+def _media_tables_ready(con) -> bool:
+    try:
+        return (schema._table_exists(con, "media_objects")
+                and schema._table_exists(con, "message_media"))
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _check_media_missing_failed(con, chats, *, details) -> dict:
+    if not _media_tables_ready(con):
+        return _check("media_missing_failed", "info", 0, "资料库尚无媒体表（格式 1/2）", "")
+    ids = [int(chat["id"]) for chat in chats]
+    if not ids:
+        return _check("media_missing_failed", "info", 0, "没有需要检查的会话", "")
+    marks = ",".join("?" for _ in ids)
+    rows = con.execute(
+        f"SELECT mm.id,mm.message_id,mm.kind,mm.archive_status,mm.reason,mm.original_name,"
+        f"m.chat_id,c.chat_id AS chat_key FROM message_media mm "
+        f"JOIN messages m ON m.id=mm.message_id JOIN chats c ON c.id=m.chat_id "
+        f"WHERE m.chat_id IN ({marks}) AND mm.archive_status IN ('missing','failed','review') "
+        f"ORDER BY mm.id", ids).fetchall()
+    breakdown = {"missing": 0, "failed": 0, "review": 0}
+    items = []
+    for row in rows:
+        breakdown[row["archive_status"]] = breakdown.get(row["archive_status"], 0) + 1
+        items.append({"message_media_id": row["id"], "kind": row["kind"],
+                      "status": row["archive_status"], "reason": row["reason"],
+                      "chat_id": row["chat_key"]})
+    count = len(rows)
+    if count:
+        return _check("media_missing_failed", "warning", count,
+                      f"有 {count} 条媒体引用缺失、失败或待核对（缺失 {breakdown['missing']}，失败 {breakdown['failed']}，待核对 {breakdown['review']}）",
+                      "补齐来源后用 retry-media 补录；不要删除原消息或已有原件",
+                      details=items if details else None, breakdown=breakdown)
+    return _check("media_missing_failed", "info", 0, "已请求的媒体引用均已保存", "")
+
+
+def _check_media_objects(con, lib_dir, *, deep: bool, details) -> dict:
+    if not _media_tables_ready(con):
+        return _check("media_objects", "info", 0, "资料库尚无媒体对象表（格式 1/2）", "")
+    problems: list[dict] = []
+    total = 0
+    for row in con.execute("SELECT sha256,bytes,object_path FROM media_objects"):
+        total += 1
+        sha = row["sha256"]
+        expected = f"objects/media/{sha[:2]}/{sha}.bin"
+        path = Path(lib_dir) / row["object_path"]
+        try:
+            if (row["object_path"] != expected
+                    or not safe_path(Path(lib_dir) / "objects", path) or not path.is_file()):
+                problems.append({"kind": "media_object_missing", "sha256": sha[:12]})
+                continue
+            if path.stat().st_size != row["bytes"]:
+                problems.append({"kind": "media_object_size", "sha256": sha[:12]})
+            elif deep and web._file_sha(path) != sha:
+                problems.append({"kind": "media_object_digest", "sha256": sha[:12]})
+        except OSError:
+            problems.append({"kind": "media_object_unreadable", "sha256": sha[:12]})
+    known = {row[0] for row in con.execute("SELECT sha256 FROM media_objects")}
+    for row in con.execute(
+            "SELECT id,preferred_sha256 FROM message_media "
+            "WHERE archive_status='saved' AND preferred_sha256 IS NOT NULL"):
+        if row["preferred_sha256"] not in known:
+            problems.append({"kind": "message_media_missing_object", "id": row["id"]})
+    derivative_failed = 0
+    derivative_unsupported = 0
+    for row in con.execute("SELECT id,sha256,status FROM media_derivatives"):
+        if row["status"] == "ready" and row["sha256"] not in known:
+            problems.append({"kind": "derivative_missing_object", "id": row["id"]})
+        elif row["status"] == "failed":
+            derivative_failed += 1
+        elif row["status"] == "unsupported":
+            derivative_unsupported += 1
+    page_media_missing = 0
+    for row in con.execute(
+            "SELECT pm.chat_id,pm.relative_path,pm.sha256,pm.bytes,c.chat_id AS chat_key "
+            "FROM page_media pm JOIN chats c ON c.id=pm.chat_id"):
+        directory = web.page_dir(lib_dir, row["chat_key"])
+        path = directory / row["relative_path"]
+        try:
+            if not safe_path(directory, path) or not path.is_file():
+                page_media_missing += 1
+                problems.append({"kind": "page_media_missing", "chat_id": row["chat_key"]})
+            elif path.stat().st_size != row["bytes"] or (deep and web._file_sha(path) != row["sha256"]):
+                page_media_missing += 1
+                problems.append({"kind": "page_media_mismatch", "chat_id": row["chat_key"]})
+        except OSError:
+            page_media_missing += 1
+            problems.append({"kind": "page_media_unreadable", "chat_id": row["chat_key"]})
+    count = len(problems)
+    severity = "error" if count else ("warning" if derivative_failed else "info")
+    message = f"媒体对象 {total} 个，发现 {count} 项缺失或损坏"
+    if derivative_failed:
+        message += f"；播放副本生成失败 {derivative_failed} 个"
+    if derivative_unsupported:
+        message += f"；暂不支持内播 {derivative_unsupported} 个"
+    return _check("media_objects", severity, count, message,
+                  "媒体原件优先；播放副本可重建。缺 FFmpeg 时可保留原件并稍后重试",
+                  details=problems if details else None,
+                  breakdown={"objects": total, "problems": count,
+                             "derivative_failed": derivative_failed,
+                             "derivative_unsupported": derivative_unsupported,
+                             "page_media_missing": page_media_missing})
+
+
+def _check_media_orphans(con, lib_dir, *, details) -> dict:
+    if not _media_tables_ready(con):
+        return _check("media_orphans", "info", 0, "资料库尚无媒体对象表（格式 1/2）", "")
+    referenced = set()
+    for row in con.execute("SELECT preferred_sha256 FROM message_media WHERE preferred_sha256 IS NOT NULL"):
+        referenced.add(row[0])
+    for row in con.execute("SELECT sha256 FROM media_derivatives"):
+        referenced.add(row[0])
+    for row in con.execute("SELECT sha256 FROM page_media"):
+        referenced.add(row[0])
+    orphans = [row[0] for row in con.execute("SELECT sha256 FROM media_objects ORDER BY sha256")
+               if row[0] not in referenced]
+    page_orphans: list[str] = []
+    pages_root = Path(lib_dir) / "pages"
+    if pages_root.is_dir():
+        for chat_dir in sorted(pages_root.iterdir()):
+            media_dir = chat_dir / "media"
+            if not media_dir.is_dir():
+                continue
+            chat = con.execute("SELECT id FROM chats WHERE chat_id=?", (chat_dir.name,)).fetchone()
+            known_paths = set()
+            if chat is not None:
+                known_paths = {row[0] for row in con.execute(
+                    "SELECT relative_path FROM page_media WHERE chat_id=?", (chat["id"],))}
+            for path in sorted(media_dir.rglob("*")):
+                if not path.is_file() or path.name.startswith(".tmp_"):
+                    continue
+                relative = path.relative_to(chat_dir).as_posix()
+                if relative not in known_paths:
+                    page_orphans.append(relative)
+    count = len(orphans) + len(page_orphans)
+    if count:
+        items = ([{"kind": "orphan_media_object", "sha256": sha[:12]} for sha in orphans]
+                 + [{"kind": "orphan_page_media", "path": path} for path in page_orphans])
+        return _check("media_orphans", "warning", count,
+                      f"发现 {len(orphans)} 个未被引用的媒体对象、{len(page_orphans)} 个孤立网页媒体副本",
+                      "孤立对象可能仍被恢复点引用，不自动删除；可用 repair --media 清理可证明安全的网页副本",
+                      details=items if details else None,
+                      breakdown={"orphan_objects": len(orphans), "orphan_page_media": len(page_orphans)})
+    return _check("media_orphans", "info", 0, "未发现孤立媒体对象或网页媒体副本", "")
+
+
 # ---------------------------------------------------------------------------
 # A. 聚合体检
 # ---------------------------------------------------------------------------
@@ -1058,6 +1232,10 @@ def checkup(con, lib_dir, *, chat_ids: list[int] | None = None, deep: bool = Fal
     run_check("orphan_files",
               lambda: _check_orphan_files(con, lib_dir, all_chats, details=details, now=now))
     run_check("space_recovery", lambda: _check_space_recovery(con, lib_dir, details=details))
+    run_check("media_missing_failed",
+              lambda: _check_media_missing_failed(con, selected, details=details))
+    run_check("media_objects", lambda: _check_media_objects(con, lib_dir, deep=deep, details=details))
+    run_check("media_orphans", lambda: _check_media_orphans(con, lib_dir, details=details))
 
     errors = sum(1 for item in checks if item["severity"] == "error")
     warnings = sum(1 for item in checks if item["severity"] == "warning")
@@ -1087,6 +1265,10 @@ def _empty_repair_counts() -> dict:
         "page_temp_planned": 0, "page_temp_removed": 0,
         "search_planned": 0, "search_rebuilt": 0, "search_failed": 0,
         "staging_planned": 0, "staging_removed": 0, "staging_failed": 0,
+        "media_derivatives_planned": 0, "media_derivatives_rebuilt": 0,
+        "media_derivatives_failed": 0, "page_media_planned": 0,
+        "page_media_removed": 0, "media_temp_planned": 0, "media_temp_removed": 0,
+        "media_clean_failed": 0,
         "actions_total": 0,
     }
 
@@ -1276,8 +1458,113 @@ def _repair_staging(lib_dir, actions, counts, *, dry_run: bool) -> None:
         actions.append(action)
 
 
+def _repair_media(con, lib_dir, actions, counts, *, dry_run: bool) -> None:
+    """重建缺失的语音播放副本并清理孤立网页媒体副本；绝不删除媒体原件。"""
+    if not _media_tables_ready(con):
+        return
+    try:
+        import media_archive
+    except ImportError:
+        media_archive = None
+    if media_archive is not None:
+        rows = con.execute(
+            "SELECT mm.id,mm.preferred_sha256,mo.container FROM message_media mm "
+            "JOIN media_objects mo ON mo.sha256=mm.preferred_sha256 "
+            "WHERE mm.archive_status='saved' AND mm.kind='voice' "
+            "AND mo.container IN ('amr','amr-wb') ORDER BY mm.id").fetchall()
+        archive = media_archive.MediaArchive(lib_dir, con=con, commit=False)
+        for row in rows:
+            ready = con.execute(
+                "SELECT 1 FROM media_derivatives WHERE source_sha256=? "
+                "AND status='ready' AND spec LIKE 'audio/wav%' LIMIT 1",
+                (row["preferred_sha256"],)).fetchone()
+            if ready is not None:
+                continue
+            action = {"kind": "media", "action": "rebuild_derivative",
+                      "message_media_id": int(row["id"]),
+                      "path": f"objects/media/{row['preferred_sha256'][:2]}/{row['preferred_sha256']}.bin"}
+            counts["media_derivatives_planned"] += 1
+            if dry_run:
+                action["status"] = "planned"
+                actions.append(action)
+                continue
+            try:
+                result = archive.generate_derivative(
+                    row["preferred_sha256"], "voice", row["container"] or "amr")
+            except Exception:
+                action.update(status="failed", reason="derivative_rebuild_failed")
+                counts["media_derivatives_failed"] += 1
+            else:
+                if result.get("status") == "ready":
+                    action["status"] = "done"
+                    counts["media_derivatives_rebuilt"] += 1
+                else:
+                    action.update(status="failed", reason=result.get("reason") or "derivative_unavailable")
+                    counts["media_derivatives_failed"] += 1
+            actions.append(action)
+    pages_root = Path(lib_dir) / "pages"
+    if pages_root.is_dir():
+        for chat_dir in sorted(pages_root.iterdir()):
+            media_dir = chat_dir / "media"
+            if not media_dir.is_dir():
+                continue
+            chat = con.execute("SELECT id FROM chats WHERE chat_id=?", (chat_dir.name,)).fetchone()
+            known = set()
+            if chat is not None:
+                known = {row[0] for row in con.execute(
+                    "SELECT relative_path FROM page_media WHERE chat_id=?", (chat["id"],))}
+            for path in sorted(media_dir.rglob("*")):
+                if not path.is_file() or path.name.startswith(".tmp_"):
+                    continue
+                relative = path.relative_to(chat_dir).as_posix()
+                if relative in known:
+                    continue
+                action = {"kind": "media", "action": "clean_page_media",
+                          "chat_id": chat_dir.name, "path": _relative_display(lib_dir, path),
+                          "reason": "orphan_page_media"}
+                counts["page_media_planned"] += 1
+                if dry_run:
+                    action["status"] = "planned"
+                    actions.append(action)
+                    continue
+                try:
+                    if not safe_path(media_dir, path):
+                        raise OSError("unsafe path")
+                    _unlink(path)
+                except Exception:
+                    action.update(status="failed", reason="page_media_clean_failed")
+                    counts["media_clean_failed"] += 1
+                else:
+                    action["status"] = "done"
+                    counts["page_media_removed"] += 1
+                actions.append(action)
+    media_root = Path(lib_dir) / "objects" / "media"
+    if media_root.is_dir():
+        for path in sorted(media_root.rglob(".tmp_*")):
+            if not path.is_file():
+                continue
+            action = {"kind": "media", "action": "clean_temp",
+                      "path": _relative_display(lib_dir, path), "reason": "media_temp_file"}
+            counts["media_temp_planned"] += 1
+            if dry_run:
+                action["status"] = "planned"
+                actions.append(action)
+                continue
+            try:
+                if not safe_path(media_root, path):
+                    raise OSError("unsafe path")
+                _unlink(path)
+            except Exception:
+                action.update(status="failed", reason="media_temp_clean_failed")
+                counts["media_clean_failed"] += 1
+            else:
+                action["status"] = "done"
+                counts["media_temp_removed"] += 1
+            actions.append(action)
+
+
 def repair(con, lib_dir, *, pages: bool = False, search_index: bool = False,
-           staging: bool = False, dry_run: bool = True,
+           staging: bool = False, media: bool = False, dry_run: bool = True,
            replace_modified: bool = False) -> dict:
     """执行安全修复（不含锁/恢复点/runs 审计；由 cmd_repair 负责）。"""
     lib_dir = Path(lib_dir)
@@ -1290,6 +1577,8 @@ def repair(con, lib_dir, *, pages: bool = False, search_index: bool = False,
         _repair_search(con, lib_dir, actions, counts, dry_run=dry_run)
     if staging:
         _repair_staging(lib_dir, actions, counts, dry_run=dry_run)
+    if media:
+        _repair_media(con, lib_dir, actions, counts, dry_run=dry_run)
     counts["actions_total"] = len(actions)
     if dry_run:
         status = "ok"
@@ -1443,6 +1732,14 @@ def _run_message(status: str, counts: dict) -> str:
         parts.append(f"清理暂存项 {counts['staging_removed']} 项")
     if counts.get("staging_failed"):
         parts.append(f"暂存清理失败 {counts['staging_failed']} 项")
+    if counts.get("media_derivatives_rebuilt"):
+        parts.append(f"重建语音播放副本 {counts['media_derivatives_rebuilt']} 个")
+    if counts.get("media_derivatives_failed"):
+        parts.append(f"播放副本重建失败 {counts['media_derivatives_failed']} 个")
+    if counts.get("page_media_removed"):
+        parts.append(f"清理孤立网页媒体副本 {counts['page_media_removed']} 个")
+    if counts.get("media_temp_removed"):
+        parts.append(f"清理媒体临时文件 {counts['media_temp_removed']} 个")
     if not parts:
         return "没有需要修复的项目"
     prefix = "修复完成：" if status == "complete" else "部分修复："
@@ -1450,7 +1747,7 @@ def _run_message(status: str, counts: dict) -> str:
 
 
 def _repair_apply(con, lib_dir, info: dict, *, pages: bool, search_index: bool,
-                  staging: bool, replace_modified: bool) -> dict:
+                  staging: bool, media: bool, replace_modified: bool) -> dict:
     started = now_iso()
     _recover_incomplete(con, started)
     recovery_id = ""
@@ -1462,6 +1759,7 @@ def _repair_apply(con, lib_dir, info: dict, *, pages: bool, search_index: bool,
                              status="running")
         con.commit()
         result = repair(con, lib_dir, pages=pages, search_index=search_index, staging=staging,
+                        media=media,
                         dry_run=False, replace_modified=replace_modified)
         actions = result["actions"]
         counts = result["counts"]
@@ -1534,8 +1832,9 @@ def cmd_repair(args) -> dict:
     pages = bool(getattr(args, "pages", False))
     search_index = bool(getattr(args, "search_index", False))
     staging = bool(getattr(args, "staging", False))
-    if not (pages or search_index or staging):
-        pages = search_index = staging = True
+    media = bool(getattr(args, "media", False))
+    if not (pages or search_index or staging or media):
+        pages = search_index = staging = media = True
     replace_modified = bool(getattr(args, "replace_modified", False))
     root = _root(args)
     lib_dir, info = schema.resolve_library(root, getattr(args, "library", None))
@@ -1545,11 +1844,12 @@ def cmd_repair(args) -> dict:
         if dry_run:
             # dry-run 严格只读：不加锁（避免创建 library.lock）、不建恢复点、不写 runs。
             result = repair(con, lib_dir, pages=pages, search_index=search_index,
-                            staging=staging, dry_run=True, replace_modified=replace_modified)
+                            staging=staging, media=media, dry_run=True,
+                            replace_modified=replace_modified)
             result["library_id"] = info["library_id"]
             return result
         with schema.LibraryLock(lib_dir):
             return _repair_apply(con, lib_dir, info, pages=pages, search_index=search_index,
-                                 staging=staging, replace_modified=replace_modified)
+                                 staging=staging, media=media, replace_modified=replace_modified)
     finally:
         con.close()

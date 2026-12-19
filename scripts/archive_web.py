@@ -7,6 +7,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import uuid
@@ -19,6 +20,13 @@ from archive_state import (
     best_asset_map, chat_stats, gaps_to_iso, message_columns,
 )
 from export_paths import IMAGE_PATH, safe_path
+
+
+MEDIA_PATH_RE = re.compile(r"^media/(voice|video|files)/[^/\\]+$")
+MEDIA_EXTENSIONS = {
+    "wav": "wav", "mp3": "mp3", "ogg": "ogg", "flac": "flac", "amr": "amr",
+    "amr-wb": "amr", "mp4": "mp4", "avi": "avi", "mov": "mov", "webm": "webm",
+}
 
 
 class PageFailure(Exception):
@@ -51,7 +59,9 @@ def _completeness(stats: dict, images_enabled: bool) -> str:
         return "empty"
     if (stats["pending_conflicts"] or stats["unresolved_sender_count"]
             or stats["unresolved_reference_count"]
-            or stats.get("image_missing") or stats.get("image_failed")):
+            or stats.get("image_missing") or stats.get("image_failed")
+            or stats.get("media_missing") or stats.get("media_failed")
+            or stats.get("media_review")):
         return "partial"
     if images_enabled and stats["image_total"] > stats["image_available"]:
         return "partial"
@@ -80,12 +90,20 @@ def _page_meta(con, chat, stats, generated_at: str) -> dict:
         "unresolved_sender_count": stats["unresolved_sender_count"],
         "unresolved_reference_count": stats["unresolved_reference_count"],
         "source": "本地资料库归档", "completeness": _completeness(stats, bool(chat["images_enabled"])),
+        "media_summary": {
+            "media_total": stats.get("media_total", 0), "media_saved": stats.get("media_saved", 0),
+            "media_missing": stats.get("media_missing", 0), "media_failed": stats.get("media_failed", 0),
+            "media_review": stats.get("media_review", 0),
+        },
         "archive": {
             "generated_at": generated_at, "message_count": stats["message_count"],
             "forwarded_count": stats["forwarded_count"], "pending_conflicts": stats["pending_conflicts"],
             "known_gaps": gaps_to_iso(stats["known_gaps"]),
             "unresolved_reference_count": stats["unresolved_reference_count"],
             "image_total": stats["image_total"], "image_available": stats["image_available"],
+            "media_total": stats.get("media_total", 0), "media_saved": stats.get("media_saved", 0),
+            "media_missing": stats.get("media_missing", 0), "media_failed": stats.get("media_failed", 0),
+            "media_review": stats.get("media_review", 0),
         },
     }
 
@@ -165,7 +183,136 @@ def prepare_page_images(con, lib_dir, chat_id: int, best_map: dict, now: str) ->
     return page_paths, manifest
 
 
-def _iter_page_messages(con, chat_id: int, best_map: dict, page_paths: dict):
+def _media_ext(container: str, kind: str) -> str:
+    if kind == "file":
+        return "bin"
+    return MEDIA_EXTENSIONS.get((container or "").lower(), "bin")
+
+
+def _media_relative(record: dict, sha256: str, container: str, kind: str,
+                    used_names: set[str], *, playback: bool = False) -> str:
+    if kind == "file":
+        from media_store import safe_export_name
+        return "media/files/" + safe_export_name(record.get("original_name") or "attachment",
+                                                  sha256, used_names)
+    ext = _media_ext(container, kind)
+    suffix = "_playback" if playback else ""
+    return f"media/{kind}/{kind}_{sha256[:8]}{suffix}.{ext}"
+
+
+def _copy_media_object(lib_dir, sha256: str, target: Path) -> None:
+    from media_store import MediaStore, copy_stream
+    source = MediaStore(lib_dir).object_path(sha256)
+    if not source.is_file():
+        raise PageFailure("media_object_missing", "资料库中的媒体对象缺失")
+    ensure_private_dir(target.parent)
+    try:
+        copy_stream(source, target, expected_sha256=sha256)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise PageFailure("media_copy_failed", "媒体副本写入失败") from exc
+
+
+def _object_bytes(con, sha256: str) -> int:
+    row = con.execute("SELECT bytes FROM media_objects WHERE sha256=?", (sha256,)).fetchone()
+    return int(row["bytes"]) if row is not None else 0
+
+
+def _media_records(con, lib_dir, chat_id: int) -> list[dict]:
+    """读取当前会话媒体引用；媒体模块缺失时返回空列表，保持旧库只读兼容。"""
+    try:
+        import media_archive
+        return media_archive.MediaArchive(lib_dir, con=con, commit=False).records(chat_id)
+    except ImportError:
+        return []
+
+
+def _build_media_views(con, lib_dir, chat_id: int, target_dir: Path, *,
+                       copy: bool = True, kinds: set[str] | None = None,
+                       now: str | None = None) -> tuple[dict[int, list[dict]], list[dict]]:
+    """为固定网页或独立导出准备媒体副本，返回按消息分组的视图与清单。
+
+    只复制已保存且校验通过的原件；播放副本按需复制。缺失/失败/待核对只
+    呈现状态，不伪造路径。所有相对路径都限定在 media/voice|video|files 下。
+    """
+    target_dir = Path(target_dir)
+    media_by_message: dict[int, list[dict]] = {}
+    manifest: list[dict] = []
+    copied: dict[str, str] = {}
+    used_names: set[str] = set()
+    for record in _media_records(con, lib_dir, chat_id):
+        kind = record.get("kind") or ""
+        if kinds is not None and kind not in kinds:
+            continue
+        view = {
+            "id": int(record["id"]), "message_id": int(record["message_id"]),
+            "kind": kind, "original_name": record.get("original_name") or "",
+            "archive_status": record.get("archive_status") or "",
+            "reason": record.get("reason") or "", "bytes": int(record.get("bytes") or 0),
+            "duration_ms": record.get("duration_ms"),
+            "sha256": record.get("preferred_sha256") or "",
+            "container": record.get("container") or "",
+            "playback_status": record.get("playback_status") or "missing",
+            "playback_sha256": record.get("playback_sha256") or "",
+            "playback_container": record.get("playback_container") or "",
+            "download_path": "", "playback_path": "", "relative_path": "",
+        }
+        if record.get("archive_status") == "saved" and record.get("preferred_sha256"):
+            original_sha = record["preferred_sha256"]
+            container = record.get("container") or ""
+            original_rel = _media_relative(record, original_sha, container, kind, used_names)
+            if original_sha not in copied:
+                if copy:
+                    _copy_media_object(lib_dir, original_sha, target_dir / original_rel)
+                copied[original_sha] = original_rel
+                manifest.append({"message_media_id": int(record["id"]), "relative_path": original_rel,
+                                 "sha256": original_sha, "bytes": _object_bytes(con, original_sha),
+                                 "kind": kind})
+            view["download_path"] = copied.get(original_sha, original_rel)
+            view["relative_path"] = view["download_path"]
+            playback_status = record.get("playback_status") or "unsupported"
+            playback_sha = record.get("playback_sha256") or ""
+            if kind in {"voice", "video"} and playback_status == "playable" and playback_sha:
+                if playback_sha == original_sha:
+                    view["playback_path"] = view["download_path"]
+                else:
+                    playback_container = record.get("playback_container") or container
+                    playback_rel = _media_relative(record, playback_sha, playback_container, kind,
+                                                   used_names, playback=True)
+                    if playback_sha not in copied:
+                        if copy:
+                            _copy_media_object(lib_dir, playback_sha, target_dir / playback_rel)
+                        copied[playback_sha] = playback_rel
+                        manifest.append({"message_media_id": int(record["id"]),
+                                         "relative_path": playback_rel, "sha256": playback_sha,
+                                         "bytes": _object_bytes(con, playback_sha), "kind": kind})
+                    view["playback_path"] = copied.get(playback_sha, playback_rel)
+            view["playback_status"] = playback_status
+        media_by_message.setdefault(int(record["message_id"]), []).append(view)
+    return media_by_message, manifest
+
+
+def _record_page_media(con, chat_id: int, manifest: list[dict], now: str) -> None:
+    con.execute("DELETE FROM page_media WHERE chat_id=?", (chat_id,))
+    for item in manifest:
+        con.execute(
+            "INSERT OR REPLACE INTO page_media "
+            "(chat_id,message_media_id,relative_path,sha256,bytes,kind,created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (chat_id, item["message_media_id"], item["relative_path"], item["sha256"],
+             item["bytes"], item["kind"], now),
+        )
+
+
+def _page_media_rows(con, chat_id: int) -> list[dict]:
+    try:
+        return [dict(row) for row in con.execute(
+            "SELECT * FROM page_media WHERE chat_id=? ORDER BY relative_path", (chat_id,))]
+    except sqlite3.DatabaseError:
+        return []
+
+
+def _iter_page_messages(con, chat_id: int, best_map: dict, page_paths: dict,
+                        media_by_message: dict | None = None):
     for row in con.execute("SELECT id,payload,is_image FROM messages WHERE chat_id=? ORDER BY timestamp,id", (chat_id,)):
         payload = json.loads(row["payload"])
         if row["is_image"]:
@@ -182,6 +329,8 @@ def _iter_page_messages(con, chat_id: int, best_map: dict, page_paths: dict):
                 payload["image_export"] = info
                 payload["media_exported"] = info["status"] == "exported"
                 payload["content"] = _image_label(info)
+        if media_by_message and row["id"] in media_by_message:
+            payload["media"] = media_by_message[row["id"]]
         yield payload
 
 
@@ -241,6 +390,19 @@ def _page_healthy(con, lib_dir, chat, pub) -> bool:
             path = directory / relative
             if (not safe_path(directory, path) or not path.is_file()
                     or path.stat().st_size != expected_bytes or _file_sha(path) != expected_sha):
+                    return False
+        for item in _page_media_rows(con, chat["id"]):
+            relative = item.get("relative_path")
+            expected_sha = item.get("sha256")
+            expected_bytes = item.get("bytes")
+            if (not isinstance(relative, str) or not MEDIA_PATH_RE.fullmatch(relative)
+                    or not isinstance(expected_sha, str) or len(expected_sha) != 64
+                    or not isinstance(expected_bytes, int) or isinstance(expected_bytes, bool)
+                    or expected_bytes < 0):
+                return False
+            path = directory / relative
+            if (not safe_path(directory, path) or not path.is_file()
+                    or path.stat().st_size != expected_bytes or _file_sha(path) != expected_sha):
                 return False
         return True
     except (OSError, ValueError, KeyError, TypeError):
@@ -287,11 +449,14 @@ def publish_page(con, lib_dir, chat_id: int, *, force: bool = False, replace_mod
         stats = chat_stats(con, chat_id)
         best_map = best_asset_map(con, chat_id)
         page_paths, manifest = prepare_page_images(con, lib_dir, chat_id, best_map, now)
+        media_by_message, media_manifest = _build_media_views(
+            con, lib_dir, chat_id, directory, copy=True, now=now)
         con.commit()
         meta = _page_meta(con, chat, stats, now)
         temp = directory / (".page_" + uuid.uuid4().hex + ".tmp")
         expected = render_html.render_html_to_file(
-            meta, _iter_page_messages(con, chat_id, best_map, page_paths), temp, base_dir=directory)
+            meta, _iter_page_messages(con, chat_id, best_map, page_paths, media_by_message),
+            temp, base_dir=directory)
         if expected["message_count"] != stats["message_count"] or not _verify_page_file(temp, expected):
             raise PageFailure("page_verify_failed", "网页回读校验失败")
         current_version = con.execute("SELECT content_version FROM chats WHERE id=?", (chat_id,)).fetchone()[0]
@@ -300,6 +465,7 @@ def publish_page(con, lib_dir, chat_id: int, *, force: bool = False, replace_mod
         existing_sha = _file_sha(target) if target.is_file() else ""
         if existing_sha == expected["html_sha256"]:
             temp.unlink(missing_ok=True)
+            _record_page_media(con, chat_id, media_manifest, now)
             _record_published(con, chat_id, chat["content_version"], expected, manifest, now)
             con.commit()
             return {"page_status": "published", "reused": True, "page_file": str(target),
@@ -316,6 +482,7 @@ def publish_page(con, lib_dir, chat_id: int, *, force: bool = False, replace_mod
         os.replace(temp, target)
         if _file_sha(target) != expected["html_sha256"]:
             raise PageFailure("page_verify_failed", "网页替换后摘要不一致")
+        _record_page_media(con, chat_id, media_manifest, now)
         _record_published(con, chat_id, chat["content_version"], expected, manifest, now)
         con.commit()
         return {"page_status": "published", "reused": False, "page_file": str(target),
@@ -340,7 +507,8 @@ def publish_page(con, lib_dir, chat_id: int, *, force: bool = False, replace_mod
 
 
 def export_chat(con, lib_dir, chat_id: int, output_dir, *, include_images: bool = True,
-                include_html: bool = True, now: str | None = None) -> dict:
+                include_html: bool = True, include_media: set[str] | None = None,
+                now: str | None = None) -> dict:
     """把资料库中的一个会话另存为独立 TXT、JSON、验证报告、网页及图片。"""
     import export_wechat
 
@@ -354,6 +522,15 @@ def export_chat(con, lib_dir, chat_id: int, output_dir, *, include_images: bool 
     messages: list[dict] = []
     copies: list[tuple[str, str, str]] = []
     saved: dict[str, str] = {}
+    output_dir = Path(output_dir).expanduser().resolve()
+    selected_media = set(include_media or ())
+    media_by_message: dict[int, list[dict]] = {}
+    media_manifest: list[dict] = []
+    if selected_media:
+        # 先只计算相对路径与清单；write_exports 负责以“目录不存在”为前提
+        # 创建私有输出目录，之后再把媒体副本写入，避免提前创建目录导致失败。
+        media_by_message, media_manifest = _build_media_views(
+            con, lib_dir, chat_id, output_dir, copy=False, kinds=selected_media, now=now)
     for row in con.execute("SELECT id,payload,is_image FROM messages WHERE chat_id=? ORDER BY timestamp,id", (chat_id,)):
         payload = json.loads(row["payload"])
         if row["is_image"]:
@@ -379,6 +556,8 @@ def export_chat(con, lib_dir, chat_id: int, output_dir, *, include_images: bool 
                 payload.pop("image_export", None)
                 payload.pop("media_exported", None)
                 payload["content"] = "[图片]"
+        if selected_media and row["id"] in media_by_message:
+            payload["media"] = media_by_message[row["id"]]
         messages.append(payload)
 
     bounds = con.execute("SELECT MIN(timestamp),MAX(timestamp) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()
@@ -412,11 +591,19 @@ def export_chat(con, lib_dir, chat_id: int, output_dir, *, include_images: bool 
             "unresolved_reference_count": stats["unresolved_reference_count"],
             "image_total": stats["image_total"], "image_available": stats["image_available"],
         },
+        "media_archive": {
+            "requested_kinds": sorted(selected_media),
+            "media_total": stats.get("media_total", 0), "media_saved": stats.get("media_saved", 0),
+            "media_missing": stats.get("media_missing", 0), "media_failed": stats.get("media_failed", 0),
+            "media_review": stats.get("media_review", 0),
+            "files_copied": len(media_manifest),
+        },
     }
-    output_dir = Path(output_dir).expanduser().resolve()
     try:
         txt_path, json_path = export_wechat.write_exports(output_dir, meta, messages,
                                                           images_requested=include_images)
+        for item in media_manifest:
+            _copy_media_object(lib_dir, item["sha256"], output_dir / item["relative_path"])
         if copies:
             export_wechat.private_output_folder(output_dir / "images")
             for relative, sha256, ext in copies:
@@ -425,12 +612,15 @@ def export_chat(con, lib_dir, chat_id: int, output_dir, *, include_images: bool 
                     stream.write(data)
         html_path = render_html.write_html_export(json_path) if include_html else None
         report = export_wechat.validate_exports(txt_path, json_path, html_path)
-    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, PageFailure) as exc:
         raise ArchiveError("export", "export_failed", "另存导出失败", "检查输出目录权限或可用空间") from exc
     result = {**report, "status": "complete", "chat": chat["name"], "chat_username": chat["username"],
               "messages": len(messages), "expanded_messages": report["forwarded_message_count"],
               "text_file": str(txt_path), "json_file": str(json_path),
               "validation_file": str(output_dir / "验证报告.json")}
+    if selected_media:
+        result["media_files"] = len(media_manifest)
+        result["media_kinds"] = sorted(selected_media)
     if html_path is not None:
         result["html_file"] = str(html_path)
     return result

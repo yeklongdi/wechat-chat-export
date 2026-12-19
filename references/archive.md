@@ -1,32 +1,33 @@
-# 本地资料库与增量归档（v4.0–v4.3.1）
+# 本地资料库与增量归档（v4.0–v5.0.0）
 
-v4.3.1 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的同时，提供 `scripts/archive.py` 本地资料库：把旧 JSON 导入或绑定当前微信会话后按需增量归档，每个会话维护一份固定离线网页，并支持冲突核对、图片补齐、校验、恢复点和独立备份恢复。v4.1 增加本机只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准；v4.3.1 修复七项消息误合并、类型冲突与归档状态缺陷。
+v5.0.0 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的同时，提供 `scripts/archive.py` 本地资料库：把旧 JSON 导入或绑定当前微信会话后按需增量归档，每个会话维护一份固定离线网页，并支持冲突核对、图片补齐、校验、恢复点和独立备份恢复。v4.1 增加本机只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准；v4.3.1 修复七项消息误合并、类型冲突与归档状态缺陷；v4.3.2 修复 R08 历史补录导致名称回退；v5.0 正式归档语音、视频和文件附件，新增媒体对象/引用/播放副本/网页副本、媒体检索、补录、备份恢复与体检修复。
 
-只有用户明确要求归档、持续保存、增量更新、资料库备份/恢复或使用阅读器/搜索/分类标签/统计/体检时才操作资料库；普通单次导出和 `render_html.py` 不会自动入库。一个资料库对应一个微信账号，可包含多个会话；两个账号即使在同一群也分别建库。v4.3.1 不常驻后台、不定时读取、不云同步、不写回微信；`serve` 是用户主动启动的前台只读服务。
+只有用户明确要求归档、持续保存、增量更新、资料库备份/恢复或使用阅读器/搜索/分类标签/统计/体检时才操作资料库；普通单次导出和 `render_html.py` 不会自动入库。一个资料库对应一个微信账号，可包含多个会话；两个账号即使在同一群也分别建库。v5.0 不常驻后台、不定时读取、不云同步、不写回微信；`serve` 是用户主动启动的前台只读服务。
 
-**版本与格式**：当前版本 `4.3.1`，`FORMAT_VERSION=2`，支持格式 1（v4.0）和格式 2。格式 1 库仍可阅读、搜索、统计、导出、校验和备份；会修改资料库的写命令需先 `migrate`。旧 v4.0 备份/恢复点可 `restore` 并自动迁移到格式 2。v4.1 的搜索索引独立可重建、不进入备份；v4.2 的分类/标签进入备份；v4.3 提供体检/修复/安全/性能能力；v4.3.1 为稳定性修复，不改变资料库格式。详见[版本、格式与迁移](#版本格式与迁移)。
+**版本与格式**：当前版本 `5.0.0`，`FORMAT_VERSION=3`，支持格式 1（v4.0）、格式 2（v4.3）和格式 3。格式 1/2 库仍可阅读、搜索、统计、导出、校验和备份；会修改资料库的写命令需先 `migrate`。旧 v4.0/v4.3 备份/恢复点可 `restore` 并自动迁移到格式 3。v4.1 的搜索索引独立可重建、不进入备份；v4.2 的分类/标签进入备份；v4.3 提供体检/修复/安全/性能能力；v5.0 的媒体对象、引用、版本、播放副本与网页副本进入备份。详见[版本、格式与迁移](#版本格式与迁移)。
 
 > **隐私**　资料库、图片、网页、搜索索引、恢复点、备份和另存导出均为本地明文；目录权限仅当前 Windows 用户与 SYSTEM，权限不等于加密。仅处理本人或获授权记录，不承诺零账号风险。公开反馈不要包含真实聊天内容、账号、密钥、数据库、完整路径或未脱敏截图。威胁模型、BitLocker/EFS、加密容器与数据库加密取舍见[安全与加密边界](security.md)。
 
 ## 版本、格式与迁移
 
-| 项目 | v4.3.1 |
+| 项目 | v5.0.0 |
 |---|---|
-| 程序版本 | `4.3.1`（`check_env.py --version`、`archive.py --version`） |
-| 资料库格式 | `FORMAT_VERSION=2`；`SUPPORTED_FORMATS=(1, 2)` |
-| 新库 | `init` 直接创建格式 2 |
-| v4.0 格式 1 库 | 可读、可搜索、可统计、可导出、可校验、可备份；会修改资料库的写命令返回 `migration_required` |
+| 程序版本 | `5.0.0`（`check_env.py --version`、`archive.py --version`） |
+| 资料库格式 | `FORMAT_VERSION=3`；`SUPPORTED_FORMATS=(1, 2, 3)` |
+| 新库 | `init` 直接创建格式 3 |
+| v4.0/v4.3 格式 1/2 库 | 可读、可搜索、可统计、可导出、可校验、可备份；会修改资料库的写命令返回 `migration_required` |
 | 迁移命令 | `archive.py migrate --dry-run`（只读看计划）→ `archive.py migrate` |
-| 旧备份/恢复点 | 可 `restore`；恢复时自动迁移到格式 2，返回 `source_format_version=1`、`format_version=2` |
+| 旧备份/恢复点 | 可 `restore`；恢复时自动迁移到格式 3，返回 `source_format_version=1/2`、`format_version=3` |
 | 搜索索引 | 独立 `search.sqlite3`，可重建；不进入备份、恢复点或 `restore` |
 | 分类/标签 | 保存在 `archive.sqlite3`，随数据库进入恢复点和独立备份 |
-| 旧版 v4.0 程序 | 打开格式 2 库会返回 `format_too_new`（退出码 1） |
+| 媒体 | 原件、引用、版本、播放副本、网页副本保存在 `archive.sqlite3` 与 `objects/media/`，随备份/恢复点进入备份 |
+| 旧版 v4.x 程序 | 打开格式 3 库会返回 `format_too_new`（退出码 1） |
 
 ### 哪些命令需要先迁移
 
-- **需要格式 2**（格式 1 上返回 `stage=migration`、`error_code=migration_required`、退出码 1）：`import`、`bind`、`update`、`backfill`、`retry-images`、`rebuild-page`、`resolve`、`category`（含 `list`）、`tag`（含 `list`）、`repair`。
-- **格式 1 上仍可用**：`list`（不带 `--category`/`--tag`）、`status`、`review`、`export`、`verify`、`backup`、`restore`、`search`（不带 `--category`/`--tag`）、`reindex`、`serve`、`stats`、`checkup`、`migrate`。`checkup` 会把格式 1 报为 `format_version` error；`list`/`search`/阅读器带分类或标签筛选时返回 `migration_required`。
-- `rebuild-page` 需要格式 2：旧 v4.0 网页要获得 URL 参数能力，需先 `migrate`，再 `rebuild-page`（`repair --pages` 只重建不健康网页，不会升级健康的旧页）。
+- **需要格式 3**（格式 1/2 上返回 `stage=migration`、`error_code=migration_required`、退出码 1）：`import`、`bind`、`update`、`backfill`、`retry-images`、`retry-media`、`rebuild-page`、`resolve`、`category`（含 `list`）、`tag`（含 `list`）、`repair`。
+- **格式 1/2 上仍可用**：`list`（不带 `--category`/`--tag`）、`status`、`review`、`export`、`verify`、`backup`、`restore`、`search`（不带 `--category`/`--tag`）、`reindex`、`serve`、`stats`、`checkup`、`migrate`。`checkup` 会把旧格式报为 `format_version` error；`list`/`search`/阅读器带分类或标签筛选时返回 `migration_required`。
+- `rebuild-page` 需要格式 3：旧 v4.0 网页要获得 URL 参数能力，需先 `migrate`，再 `rebuild-page`（`repair --pages` 只重建不健康网页，不会升级健康的旧页）。
 
 ### 迁移步骤与结果
 
@@ -41,11 +42,11 @@ v4.3.1 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的
 & $taskPython -B $taskArchive migrate
 ```
 
-- `migrate --dry-run` 返回 `status=ok`、`operation=migrate`、`dry_run=true`、`needs_migration`、`current_format`、`target_format`、`pending_changes`、`recovery_required`（库内是否有数据）、`write_status=unchanged`。已是格式 2 时 `needs_migration=false`、`pending_changes=[]`。
-- `migrate` 取写锁；有数据时先建立整库恢复点（`reason=migrate`）；在单事务中新增 `categories`、`chat_categories`、`tags`、`chat_tags`，把 `library.format_version` 设为 2、`PRAGMA user_version=2`、`library.revision+1`，写一条 `operation=migrate` 的 `runs` 记录；成功后返回 `status=ok`、`write_status=committed`、`current_format=1`、`target_format=2`、`recovery_id`、`run_id`、`message`。已是格式 2 时返回 `write_status=unchanged`。
+- `migrate --dry-run` 返回 `status=ok`、`operation=migrate`、`dry_run=true`、`needs_migration`、`current_format`、`target_format`、`pending_changes`、`recovery_required`（库内是否有数据）、`backup_recommended`、`write_status=unchanged`。已是格式 3 时 `needs_migration=false`、`pending_changes=[]`。
+- `migrate` 取写锁；有数据时先建立整库恢复点（`reason=migrate`）；在单事务中补齐缺失的分类/标签表与 `media_objects`、`message_media`、`media_versions`、`media_derivatives`、`media_preferences`、`page_media`，把 `library.format_version` 设为 3、`PRAGMA user_version=3`、`library.revision+1`，写一条 `operation=migrate` 的 `runs` 记录；提交前执行 `integrity_check` 与 `foreign_key_check`。成功后返回 `status=ok`、`write_status=committed`、`current_format`、`target_format=3`、`recovery_id`、`run_id`、`message`。已是格式 3 时返回 `write_status=unchanged`。
 - 迁移失败时事务回滚，原库不变；本次未提交的恢复点会清理；失败会写入 `runs`（`status=failed`）。若迁移后完整性检查失败，保留恢复点供恢复。
 - 迁移前请先 `backup` 或确认有可用恢复点：迁移后旧版 v4.0 程序会以 `format_too_new` 拒绝打开；需要回到 v4.0 时用迁移前备份恢复到新目录。迁移不会删除旧消息、图片、网页、冲突或恢复点。
-- 旧 v4.0 备份/恢复点：`restore --backup ...` 或 `restore --recovery ...` 会先按格式 1 校验，再恢复到新目录并自动迁移到格式 2、重建网页；返回 `source_format_version=1`、`format_version=2`。旧备份不需要先手工迁移。
+- 旧 v4.0/v4.3 备份/恢复点：`restore --backup ...` 或 `restore --recovery ...` 会先按原格式校验，再恢复到新目录并自动迁移到格式 3、重建网页；返回 `source_format_version`、`format_version=3`。旧备份不需要先手工迁移。
 
 ### v4.0 发布前修复（已包含在 v4.3.0）
 
@@ -66,6 +67,13 @@ v4.3.1 在保留 v3.1 单次导出（`export_wechat.py`、`render_html.py`）的
 - **R06 声明时间范围校验**：显式声明 `range_start_inclusive`/`range_end_exclusive` 时，顶层消息必须落在左闭右开区间内；越界在预览和应用阶段以 `range_mismatch` 拒绝，不写覆盖或推进进度。合并转发内部时间不受限；缺少边界的旧格式输入仍按消息时间推算。旧库中可证实的矛盾由 `verify` 报告 `message_outside_coverage:<id>`，保留原记录供复核。
 - **R07 无变更导入不返回悬空恢复点**：无业务变更时顶层与逐会话 `recovery_id` 为空，不保留恢复点，`runs` 中的引用同步清空；同批多会话变更共用一个可用的整库恢复点，恢复到新目录后与变更前业务快照一致。
 - 资料库格式仍为 2，保留格式 1 的既有兼容行为。旧库若已有误合并消息，需用原始导出核对，不能承诺自动还原。
+
+### v4.3.2 补录名称稳定性（R08）
+
+- **名称判定与消息/媒体写入分开**：补齐旧导出中的图片后重导，或先导入新记录再首次补入历史记录，只更新消息/媒体，不把当前群名与网页标题改回旧名。名称观察时间使用来源声明的 `range_end_exclusive` 作为保守代理；缺少声明边界时沿用消息时间推算，绝不使用导入执行时间。
+- **何时改名**：只有尚未处理完的输入参与；只有最新名称观察时间严格晚于库内当前名称依据、且该时刻名称唯一时才更新。旧名称与未采纳的异名加入 `old_names` 去重别名，仍可按旧名执行 `status`、`search` 等操作。真正更晚且唯一的改名仍会更新。
+- **何时保留并复核**：同一时间依据出现不同名称、无可用时间依据、当前名称依据缺失或会话已绑定微信时，保留当前名称，把新出现的异名加入别名，并在逐会话结果返回 `name_status=needs_review`、`name_review.reason`。已绑定会话的新名称由 `update` 按本机当前名称更新，历史导入不自动覆盖。
+- **可观察结果**：`import` 预览与应用共用同一判定；逐会话结果新增 `name_status`（`initial`、`renamed`、`kept_historical`、`unchanged`、`none`、`needs_review`）、`name_review`、`aliases_added`。补录媒体不新增重复消息，网页路径稳定；备份恢复保留名称、别名、消息、图片与网页。来源 `meta` 记录 `chat_name`/`name_accepted`，旧库缺少这些字段时按保守策略兼容，不改变资料库格式。
 
 ## 快速开始
 
@@ -719,6 +727,44 @@ v4.2 把分类/标签作为用户数据保存在 `archive.sqlite3`，新增格�
 - **数字口径**：合成数据、单机、单次结果；不含真实微信数据；耗时/内存会随机器、磁盘、杀毒软件、消息内容、图片数量和网页内容变化，不能据此保证所有电脑。浏览器测试（Playwright + 本机 Chrome）为可选，缺少时自动跳过。
 - **当前计划目标（不是实测承诺）**：100k 条预览 ≤25s、首次应用 ≤50s、新增 100 条 ≤25s、网页重建 ≤22s、常见 ≥3 字搜索 P95 ≤200ms、`checkup` ≤20s。1M 条至少完成导入、搜索、分页、体检并记录实测，不设硬门槛。实测摘要：100k 纯文本全部达标（预览 16.15s、首次应用 28.17s、新增 100 条 2.70s、网页重建 9.57s、搜索 P95 66.6ms、`checkup` 6.99s）；100k + 1,000 张图片两次运行分别记录，预览优化后 19.11s，首次应用一次 48.23s 达标、另一次受共享桌面后台负载影响为 115.14s；1M 完成并记录（预览 190.5s、首次应用 307.8s、`checkup` 67.05s、峰值 RSS 2,028MB）。完整数据、两次图片运行差异与限制见 [benchmark-v4.3.md](../reports/benchmark-v4.3.md)。
 - v4.0 历史合成基线（10k/100k，纯文本、无图片）仅用于对比，不代表 v4.3 优化后的结果；v4.3 的实测以报告为准。
+
+## v5.0 媒体正式入库
+
+### 媒体清单格式
+
+导出 JSON 可在顶层 `media[]`、`metadata.media[]` 或消息内 `media[]` 声明媒体。每项字段：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `kind` | 是 | `voice`、`video`、`file` |
+| `slot` | 是 | 非负整数；同一消息同类型多附件用不同槽位 |
+| `original_name` | 是 | 原始显示名；允许 Windows 保留名，但落盘路径必须安全 |
+| `relative_path` | 是 | 相对输入目录的受控路径；拒绝绝对路径、`..`、链接/联接点、设备名、越界与非法字符 |
+| `bytes` | 是 | 非负整数，必须与文件实际大小一致 |
+| `sha256` | 是 | 64 位十六进制，必须与文件实际 SHA-256 一致 |
+| `message_ref` | 建议 | `chat_username` + 有效 `server_id`，或 `chat_username` + `source_database` + `local_id`；无可靠引用不会被自动挂接 |
+| `duration_ms` | 否 | 非负整数；缺失时由 FFprobe 探测 |
+| `source_evidence` | 否 | 来源说明，最长 300 字符 |
+
+不合格条目跳过并记入 `media_warnings`（`code`、`message`、`origin`、`index`）；源文件缺失保留候选并记 `missing_source`。`import --preview` 的 `inputs[].media_declared`、`media_candidates`、`media_warnings` 给出清单摘要；`chats[].media.matrix.rows` 给出逐候选状态（`matched`、`missing`、`missing_source`、`digest_mismatch`、`conflict`、`kind_mismatch`、`missing_message`、`message_ambiguous`、`unverified_reference`）；`chats[].media.summary.by_kind` 给出 `requested`/`saved`/`missing`/`failed`/`review`/`playable`/`unsupported`；`chats[].media.estimate` 给出对象、网页副本、播放副本与暂存空间估算。
+
+### 导入、补录与网页
+
+- `import --input ... --preview` 默认按清单声明的类型归档媒体；`--include-media voice,video,file` 可只选部分类型；`--no-media` 只归档消息与文字。预览编号绑定库 revision、输入摘要与媒体类型；变化后需重新预览。
+- 原件按 SHA-256 分块写入 `objects/media/<前2位>/<摘要>.bin`，同内容只存一份；`message_media` 记录引用状态与首选对象，`media_versions` 保留候选版本，`media_derivatives` 记录播放副本，`page_media` 记录固定网页副本。网页与独立导出使用相对路径 `media/voice|video|files/...`；独立导出默认不复制大媒体，需显式 `--media voice,video,file`。
+- `retry-media --input ... --preview|--apply [--preview-id ID] [--chat ...] [--kinds ...] [--rebuild-derivatives]`：只补缺失/失败/待核对引用，或重建缺失语音播放副本；不新增消息、不改会话名；已处于相同状态视为 `unchanged`。补录清单必须声明补齐文件的 `sha256` 与 `bytes`。
+- 固定网页与阅读器：原件状态与内播状态分开。WAV/MP3 等浏览器兼容音频与 MP4 视频按需播放；AMR/AMR-WB 语音在 FFmpeg 可用时生成 WAV 播放副本；浏览器不兼容的视频仍可下载原件。缺 FFmpeg 可归档原件，`playable` 为 0 或 `unsupported`，不阻断归档。阅读器新增 `/api/media`、`/media/<sha>`、`/download/<id>`、`/chat/<key>/media/...`，支持 HEAD、单区间 Range（206/416）、中文附件名 `filename*=UTF-8''...` 下载、按类型/状态/关键词筛选与定位原消息。网页 CSP 增加 `media-src 'self' file:`，不加载外部资源。
+- 搜索：`search` 新增 `--media-kind`、`--media-status`、`--source all|original|transcript`；媒体名/类型/状态进入索引文本，转写文本在 v5.3 接入。结果含 `media_kinds`、`media_statuses`、`has_transcript`、`transcript_snippet`。
+
+### 备份、恢复、体检与修复
+
+- `backup` 清单新增 `media_objects`、`media_object_count`、`message_media_count`；媒体对象复制到 `backup/objects/media/...` 并逐个校验 SHA-256/大小。`restore` 校验后恢复媒体对象，失败不会替换原库；`verify` 校验 `media_objects` 路径/大小/摘要、`message_media` 引用对象、`media_derivatives` 与 `page_media` 副本。
+- `checkup` 新增 `media_missing_failed`、`media_objects`、`media_orphans` 三项（共 16 项）；`repair --media` 重建缺失语音播放副本、清理孤立网页媒体副本与媒体临时文件，不删除原件；网页缺失由 `repair --pages` 重建。
+- 取消语义：`import` 提交前取消回滚当前事务，不写入；提交后取消只跳过网页/索引等派生步骤，返回 `status=partial`、`page_status=pending`，已完成数据保留，可 `rebuild-page` 恢复。
+
+### v5.0 合成基准
+
+脚本：`tests/benchmark_v5_media.py`。合成 1 GiB 与 4.1 GiB 单文件各 3 次，记录预览、入库、网页副本、Python 峰值分配与进程峰值工作集；10 万条消息首次导入后追加 100 条，验证旧媒体不重拷。报告见 [benchmark-v5.0.md](../reports/benchmark-v5.0.md)。数字为合成数据、单机结果，不含真实微信；真实微信媒体编码兼容性未验证。
 
 ## 隐私边界
 

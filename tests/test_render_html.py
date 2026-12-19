@@ -19,7 +19,7 @@ import render_html as viewer
 from test_catalog_and_summary import BODY, GROUP, OWNER, PERSON, TITLE, shard, synthetic_account
 from test_image_export import group  # noqa: F401 复用合成图片、索引和账号夹具
 
-CSP = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">"""
+CSP = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; media-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">"""
 ATTACK = """</title><script>alert(1)</script></script><img src=x onerror=alert(1)><!--&"'\u2028\u2029{{payload}}"""
 IMAGE = "images/0001_012345abcdef.png"
 URL = "https://example.invalid/notes?a=1&b=2"

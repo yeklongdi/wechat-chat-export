@@ -1,4 +1,4 @@
-"""v4.3 本地资料库的存储结构（格式 2）、私有目录、写锁、恢复点与对象存储。"""
+"""v5.0 本地资料库的存储结构（格式 3）、私有目录、写锁、恢复点与对象存储。"""
 from __future__ import annotations
 
 import csv
@@ -16,8 +16,8 @@ import uuid
 
 from export_paths import safe_path
 
-FORMAT_VERSION = 2
-SUPPORTED_FORMATS = (1, FORMAT_VERSION)
+FORMAT_VERSION = 3
+SUPPORTED_FORMATS = (1, 2, FORMAT_VERSION)
 SHANGHAI = timezone(timedelta(hours=8))
 LIBRARY_DB = "archive.sqlite3"
 PAGE_NAME = "聊天记录.html"
@@ -377,7 +377,79 @@ CREATE TABLE IF NOT EXISTS chat_tags (
 CREATE INDEX IF NOT EXISTS ix_chat_tags_tag ON chat_tags(tag_id);
 """
 
-SCHEMA = SCHEMA + V2_SCHEMA
+# v5.0：媒体原件、消息媒体引用、候选版本、播放副本、会话偏好与固定网页媒体副本。
+# 只新增表，不修改 v4.x 的消息/图片表；格式 2 库可增量迁移到格式 3。
+SCHEMA3 = """
+CREATE TABLE IF NOT EXISTS media_objects (
+  sha256 TEXT PRIMARY KEY,
+  bytes INTEGER NOT NULL CHECK (bytes >= 0),
+  media_type TEXT NOT NULL DEFAULT '',
+  container TEXT NOT NULL DEFAULT '',
+  codec TEXT NOT NULL DEFAULT '',
+  object_path TEXT NOT NULL,
+  probe_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS message_media (
+  id INTEGER PRIMARY KEY,
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('voice','video','file')),
+  slot INTEGER NOT NULL DEFAULT 0 CHECK (slot >= 0),
+  original_name TEXT NOT NULL DEFAULT '',
+  archive_status TEXT NOT NULL CHECK (archive_status IN ('not_requested','saved','missing','failed','review')),
+  reason TEXT NOT NULL DEFAULT '',
+  preferred_sha256 TEXT REFERENCES media_objects(sha256),
+  bytes INTEGER NOT NULL DEFAULT 0 CHECK (bytes >= 0),
+  duration_ms INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (message_id, kind, slot)
+);
+CREATE INDEX IF NOT EXISTS ix_message_media_message ON message_media(message_id);
+CREATE INDEX IF NOT EXISTS ix_message_media_kind_status ON message_media(kind, archive_status);
+CREATE TABLE IF NOT EXISTS media_versions (
+  id INTEGER PRIMARY KEY,
+  message_media_id INTEGER NOT NULL REFERENCES message_media(id) ON DELETE CASCADE,
+  sha256 TEXT NOT NULL REFERENCES media_objects(sha256),
+  source_evidence TEXT NOT NULL DEFAULT '',
+  selected INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_media_versions_reference ON media_versions(message_media_id);
+CREATE TABLE IF NOT EXISTS media_derivatives (
+  id INTEGER PRIMARY KEY,
+  source_sha256 TEXT NOT NULL REFERENCES media_objects(sha256),
+  spec TEXT NOT NULL,
+  tool_version TEXT NOT NULL,
+  sha256 TEXT NOT NULL REFERENCES media_objects(sha256),
+  object_path TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('ready','failed','unsupported')),
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE (source_sha256, spec, tool_version)
+);
+CREATE INDEX IF NOT EXISTS ix_media_derivatives_source ON media_derivatives(source_sha256);
+CREATE TABLE IF NOT EXISTS media_preferences (
+  chat_id INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+  voice INTEGER NOT NULL DEFAULT 0,
+  video INTEGER NOT NULL DEFAULT 0,
+  file INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS page_media (
+  chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  message_media_id INTEGER NOT NULL REFERENCES message_media(id) ON DELETE CASCADE,
+  relative_path TEXT NOT NULL,
+  sha256 TEXT NOT NULL REFERENCES media_objects(sha256),
+  bytes INTEGER NOT NULL CHECK (bytes >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('voice','video','file')),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (chat_id, relative_path)
+);
+CREATE INDEX IF NOT EXISTS ix_page_media_chat ON page_media(chat_id);
+"""
+
+SCHEMA = SCHEMA + V2_SCHEMA + SCHEMA3
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
@@ -467,15 +539,27 @@ def open_library_readonly(lib_dir: Path) -> sqlite3.Connection:
 
 
 def migrate_schema(con: sqlite3.Connection, *, commit: bool = True) -> None:
-    """把 v4.0（格式 1）库原地升级到格式 2；调用方负责事务与恢复点。"""
+    """把格式 1 或 2 库原地升级到格式 3；调用方负责事务与恢复点。
+
+    格式 1 先补齐分类/标签表（1 → 2），再补齐媒体表（2 → 3）。迁移只新增
+    表和切换版本号，不改写既有消息、图片或分类数据；失败由调用方回滚。
+    """
     info = library_info(con)
-    if int(info["format_version"]) == FORMAT_VERSION:
+    version = int(info["format_version"])
+    if version == FORMAT_VERSION:
         return
-    if int(info["format_version"]) not in SUPPORTED_FORMATS:
+    if version not in SUPPORTED_FORMATS:
         raise ArchiveError("migration", "format_unsupported", "资料库格式版本不受支持", "请使用匹配版本")
-    for statement in V2_SCHEMA.split(";"):
-        if statement.strip():
-            con.execute(statement)
+    if version == 1:
+        for statement in V2_SCHEMA.split(";"):
+            if statement.strip():
+                con.execute(statement)
+        version = 2
+    if version == 2:
+        for statement in SCHEMA3.split(";"):
+            if statement.strip():
+                con.execute(statement)
+        version = 3
     con.execute("UPDATE library SET format_version=?,updated_at=? WHERE id=1", (FORMAT_VERSION, now_iso()))
     con.execute(f"PRAGMA user_version={FORMAT_VERSION}")
     if commit:
@@ -593,6 +677,20 @@ def _referenced_assets(con: sqlite3.Connection) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def _table_exists(con: sqlite3.Connection, name: str) -> bool:
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _referenced_media_objects(con: sqlite3.Connection) -> list[dict]:
+    """返回格式 3 中需要随恢复点保留的全部媒体对象（含播放副本）。"""
+    if not _table_exists(con, "media_objects"):
+        return []
+    rows = con.execute(
+        "SELECT sha256,bytes,media_type,container,codec,object_path FROM media_objects ORDER BY sha256"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def _snapshot_db(con: sqlite3.Connection, target: Path) -> None:
     destination = sqlite3.connect(str(target))
     try:
@@ -602,11 +700,15 @@ def _snapshot_db(con: sqlite3.Connection, target: Path) -> None:
 
 
 def _manifest_counts(con: sqlite3.Connection) -> dict:
-    return {
+    counts = {
         "chat_count": con.execute("SELECT COUNT(*) FROM chats").fetchone()[0],
         "message_count": con.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
         "asset_count": con.execute("SELECT COUNT(*) FROM assets").fetchone()[0],
     }
+    if _table_exists(con, "media_objects"):
+        counts["media_object_count"] = con.execute("SELECT COUNT(*) FROM media_objects").fetchone()[0]
+        counts["message_media_count"] = con.execute("SELECT COUNT(*) FROM message_media").fetchone()[0]
+    return counts
 
 
 def create_recovery_point(con: sqlite3.Connection, lib_dir: Path, reason: str) -> str:
@@ -625,7 +727,8 @@ def create_recovery_point(con: sqlite3.Connection, lib_dir: Path, reason: str) -
             "created_at": now_iso(), "reason": reason,
             "db_sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
             "db_bytes": snapshot.stat().st_size,
-            "objects": _referenced_assets(con), **_manifest_counts(con),
+            "objects": _referenced_assets(con),
+            "media_objects": _referenced_media_objects(con), **_manifest_counts(con),
         }
         (folder / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         return recovery_id

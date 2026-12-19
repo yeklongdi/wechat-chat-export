@@ -155,6 +155,7 @@ def overview(con: sqlite3.Connection, lib_dir) -> dict:
         " FROM messages"
     ).fetchone()
     images = _image_counts(con)
+    media = state.media_counts(con)
     pending = con.execute("SELECT COUNT(*) FROM conflicts WHERE status='pending'").fetchone()[0]
     return {
         "library_id": info["library_id"],
@@ -171,6 +172,9 @@ def overview(con: sqlite3.Connection, lib_dir) -> dict:
         "image_available": images["image_available"],
         "image_missing": images["image_missing"],
         "image_failed": images["image_failed"],
+        "media_total": media["media_total"], "media_saved": media["media_saved"],
+        "media_missing": media["media_missing"], "media_failed": media["media_failed"],
+        "media_review": media["media_review"],
         "pending_conflicts": int(pending),
         "known_gap_count": _coverage_gap_count(con),
         "unresolved_sender_count": int(messages["unresolved_sender_count"]),
@@ -340,6 +344,7 @@ def chat_stats(con: sqlite3.Connection, chat_id: int) -> dict:
     types.sort(key=lambda item: (-item["count"], item["type"]))
 
     images = _image_counts(con, cid)
+    media = state.media_counts(con, cid)
     pending = int(con.execute(
         "SELECT COUNT(*) FROM conflicts WHERE chat_id=? AND status='pending'", (cid,)
     ).fetchone()[0])
@@ -362,6 +367,9 @@ def chat_stats(con: sqlite3.Connection, chat_id: int) -> dict:
         "image_available": images["image_available"],
         "image_missing": images["image_missing"],
         "image_failed": images["image_failed"],
+        "media_total": media["media_total"], "media_saved": media["media_saved"],
+        "media_missing": media["media_missing"], "media_failed": media["media_failed"],
+        "media_review": media["media_review"],
         "pending_conflicts": pending,
         "unresolved_reference_count": unresolved_reference_count,
         "known_gaps": state.gaps_to_iso(gaps),

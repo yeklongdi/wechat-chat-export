@@ -48,7 +48,7 @@ python -B scripts/render_html.py 'D:\导出\测试群\聊天记录.json' --outpu
 
 ## 本地资料库与增量归档（v4.0–v4.3）
 
-如果希望把同一会话长期保存、反复更新，而不是每次新建导出目录，可以使用本地资料库。v4.0 提供离线导入旧 JSON、绑定当前微信会话后按需增量归档、固定离线网页、冲突核对、图片补齐、恢复点与独立备份；v4.1 增加只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准。v3.1 的单次导出和 `render_html.py` 继续可用，且不会自动入库；只有明确要求归档时才建库。
+如果希望把同一会话长期保存、反复更新，而不是每次新建导出目录，可以使用本地资料库。v4.0 提供离线导入旧 JSON、绑定当前微信会话后按需增量归档、固定离线网页、冲突核对、图片补齐、恢复点与独立备份；v4.1 增加只读阅读器与跨会话搜索；v4.2 增加分类/标签、图片统一浏览、统计与格式 2 迁移；v4.3 增加体检/修复、安全加固与性能基准；v5.0 正式归档语音、视频和文件附件，支持按需播放、媒体检索、补录、备份恢复与体检修复。v3.1 的单次导出和 `render_html.py` 继续可用，且不会自动入库；只有明确要求归档时才建库。
 
 在 Skill 根目录执行（路径为示意）：
 
@@ -60,7 +60,7 @@ python -B scripts/archive.py import --input 'D:\导出\读书会' --apply --prev
 
 旧 JSON 导入不需要登录微信。要接入当前微信会话的持续更新，再执行 `bind --chat '读书会' --from 2026-12-01`，之后用 `update --chat '读书会'`；打开 `status --chat '读书会'` 返回的 `page_file` 即可阅读（多库时加 `--library`）。默认资料库在 `%LOCALAPPDATA%\wechat-chat-export\libraries\`，可用 `--root` 指定其他私有目录。资料库、图片、网页、搜索索引、恢复点和备份都是本机明文，目录权限不等于加密；只处理本人或获授权的记录，不承诺零账号风险。
 
-升级后可在 Skill 根目录运行 `python -B scripts/check_env.py --version` 确认版本为 `4.3.1`；`archive_offline_ready` 表示离线归档所需文件及 Python SQLite 已就绪，`fts5`、`fts5_trigram`、`search_mode` 表示全文检索能力与当前模式（`fts5-trigram` 或降级 `like`）。完整命令、预览确认、冲突处理、备份恢复和退出码见[本地资料库与增量归档操作指南](archive.md)。
+升级后可在 Skill 根目录运行 `python -B scripts/check_env.py --version` 确认版本为 `5.0.0`；`archive_offline_ready` 表示离线归档所需文件及 Python SQLite 已就绪，`fts5`、`fts5_trigram`、`search_mode` 表示全文检索能力与当前模式（`fts5-trigram` 或降级 `like`）；`optional.ffmpeg`/`optional.ffprobe` 表示可选的媒体探测与播放副本工具是否可用。完整命令、预览确认、冲突处理、备份恢复和退出码见[本地资料库与增量归档操作指南](archive.md)。
 
 ### 阅读器、搜索、分类标签、统计与体检（v4.1–v4.3）
 
@@ -69,7 +69,7 @@ python -B scripts/archive.py import --input 'D:\导出\读书会' --apply --prev
 - **分类与标签**：`category create '公司工作'`、`category set --chat '读书会' --category '公司工作'`、`tag create '重要资料'`、`tag attach --chat '读书会' --tag '重要资料'`。一个会话最多一个分类、可有多个标签；删除需 `--yes` 或交互确认，只解除关联。`list`、`search`、`status` 会显示分类/标签。
 - **图片与统计**：阅读器 `/images` 只列已归档可用图片（原图优先，否则缩略图），支持会话/日期/版本筛选、加载更多、灯箱和跳原消息；缺失/失败图片只在统计中显示。`python -B scripts/archive.py stats --chat '读书会'` 输出概览与月度、发言人、活跃时段、星期、类型等统计。
 - **体检与修复**：`python -B scripts/archive.py checkup` 只读体检；无 error 退出码 0（可含 warning），有 error 退出码 1。`repair --dry-run` 先看将处理项，`repair --apply` 只修可重建项（网页、搜索索引、过期预览/临时文件、孤立页图），不删除正式消息、图片对象、冲突、恢复点或备份。
-- **旧库迁移**：v4.0 的格式 1 库仍可阅读、搜索、导出和备份；会修改资料库的写命令需先 `python -B scripts/archive.py migrate`。先 `migrate --dry-run` 查看，迁移前建议 `backup`；迁移后旧版 v4.0 程序会以 `format_too_new` 拒绝打开。旧 v4.0 备份/恢复点仍可 `restore` 并自动迁移到格式 2。
+- **旧库迁移**：v4.0/v4.3 的格式 1/2 库仍可阅读、搜索、导出和备份；会修改资料库的写命令需先 `python -B scripts/archive.py migrate`。先 `migrate --dry-run` 查看，迁移前建议 `backup`；迁移后旧版 v4.x 程序会以 `format_too_new` 拒绝打开。旧 v4.0/v4.3 备份/恢复点仍可 `restore` 并自动迁移到格式 3。
 
 安全边界、BitLocker/EFS、加密容器与数据库加密的取舍见[安全与加密边界](security.md)。v4.3 未做真实微信端到端验收，合成测试不等于真机结论；浏览器测试为可选。
 

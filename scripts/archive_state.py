@@ -102,6 +102,40 @@ def pending_conflict_count(con: sqlite3.Connection, chat_id: int) -> int:
     return con.execute("SELECT COUNT(*) FROM conflicts WHERE chat_id=? AND status='pending'", (chat_id,)).fetchone()[0]
 
 
+def media_counts(con: sqlite3.Connection, chat_id: int | None = None) -> dict:
+    """返回媒体引用计数；格式 1/2 库没有媒体表时返回全零，保持旧库可读。"""
+    empty = {"media_total": 0, "media_saved": 0, "media_missing": 0,
+             "media_failed": 0, "media_review": 0, "media_not_requested": 0,
+             "media_requested": 0}
+    try:
+        exists = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_media'"
+        ).fetchone() is not None
+    except sqlite3.DatabaseError:
+        return empty
+    if not exists:
+        return empty
+    where = " WHERE m.chat_id=?" if chat_id is not None else ""
+    params = (chat_id,) if chat_id is not None else ()
+    row = con.execute(
+        "SELECT COUNT(*) AS total,"
+        " COALESCE(SUM(CASE WHEN mm.archive_status='saved' THEN 1 ELSE 0 END),0) AS saved,"
+        " COALESCE(SUM(CASE WHEN mm.archive_status='missing' THEN 1 ELSE 0 END),0) AS missing,"
+        " COALESCE(SUM(CASE WHEN mm.archive_status='failed' THEN 1 ELSE 0 END),0) AS failed,"
+        " COALESCE(SUM(CASE WHEN mm.archive_status='review' THEN 1 ELSE 0 END),0) AS review,"
+        " COALESCE(SUM(CASE WHEN mm.archive_status='not_requested' THEN 1 ELSE 0 END),0) AS not_requested,"
+        " COALESCE(SUM(CASE WHEN mm.archive_status!='not_requested' THEN 1 ELSE 0 END),0) AS requested"
+        " FROM message_media mm JOIN messages m ON m.id=mm.message_id" + where, params
+    ).fetchone()
+    return {
+        "media_total": int(row["total"] or 0), "media_saved": int(row["saved"] or 0),
+        "media_missing": int(row["missing"] or 0), "media_failed": int(row["failed"] or 0),
+        "media_review": int(row["review"] or 0),
+        "media_not_requested": int(row["not_requested"] or 0),
+        "media_requested": int(row["requested"] or 0),
+    }
+
+
 def best_asset_map(con: sqlite3.Connection, chat_id: int) -> dict[int, dict]:
     rows = con.execute(
         "SELECT ma.message_id,ma.asset_sha256,ma.variant,ma.reason,ma.preferred,a.bytes,a.ext "
@@ -180,6 +214,7 @@ def chat_stats(con: sqlite3.Connection, chat_id: int) -> dict:
     stats["image_failed"] = int(image_states["image_failed"] or 0)
     stats["pending_conflicts"] = pending_conflict_count(con, chat_id)
     stats["known_gaps"] = coverage_gaps(con, chat_id)
+    stats.update(media_counts(con, chat_id))
     return stats
 
 

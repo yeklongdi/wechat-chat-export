@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>微信聊天导出 · 本地资料库</title>
+<link rel="stylesheet" href="/app.css">
+<header><div class="bar"><strong>微信聊天导出</strong><small id="version"></small>
+<span class="local">本机运行</span><button id="stop">停止服务</button></div></header>
+<main>
+  <aside>
+    <label for="lib">当前资料库</label>
+    <select id="lib"></select>
+    <button id="new">新建资料库</button>
+    <nav>
+      <button data-view="home" class="current">会话管理</button>
+      <button data-page="/search">全文搜索</button>
+      <button data-page="/media">语音、视频与附件</button>
+      <button data-page="/images">图片浏览</button>
+      <button data-page="/stats">数据统计</button>
+      <button data-view="tools">备份与维护</button>
+      <button data-view="env">环境自检</button>
+    </nav>
+  </aside>
+  <article>
+    <section id="home">
+      <div class="row"><h1>会话管理</h1><button class="primary" id="import">导入或更新</button></div>
+      <p id="counts"></p>
+      <div id="welcome" hidden>
+        <h2>保存第一份聊天记录</h2>
+        <p>先建一个资料库，再选择包含「聊天记录.json」的文件夹。图片和媒体请保留原目录结构。</p>
+        <button class="primary" id="first">新建资料库</button>
+      </div>
+      <div id="actions" hidden>
+        <div class="row"><input id="filter" type="search" placeholder="查找会话、分类或标签" aria-label="筛选会话">
+        <button id="demo">演示数据</button><button id="retry">补录媒体</button></div>
+        <div id="chats"></div>
+      </div>
+      <footer>只导入本人或已获授权的可读文件。资料库、备份和导出均为本地明文。此页不连接微信。</footer>
+    </section>
+    <section id="tools" hidden>
+      <h1>备份与维护</h1>
+      <h2>备份与恢复</h2><p>备份包含消息与已归档的媒体。恢复副本会出现在资料库列表中，原库保持不变。</p>
+      <button data-run="backup">创建完整备份</button> <button id="restore">从备份文件夹恢复</button>
+      <h2>检查与修复</h2><p>检查资料库和媒体引用。修复前请先备份，预览后再重建网页、媒体副本与搜索索引。</p>
+      <button data-run="checkup">资料库体检</button> <button data-run="verify">完整校验</button> <button data-run="repair">预览修复</button>
+    </section>
+    <section id="env" hidden><h1>环境自检</h1><div id="checks"></div>
+      <p>缺少 FFmpeg 仅影响部分播放副本的生成。关闭标签页不会立即停止服务，闲置一小时后自动退出。</p></section>
+    <section id="result" hidden aria-live="polite">
+      <div class="row"><h2 id="stage"></h2><button id="dismiss">关闭</button></div>
+      <progress id="progress" max="1"></progress><div id="summary"></div>
+      <details><summary>查看详细结果</summary><pre id="detail"></pre></details>
+      <button id="apply" class="primary">确认写入</button>
+      <button id="cancel">取消任务</button>
+      <button id="again">重新执行</button>
+      <button id="open">打开文件夹</button>
+    </section>
+    <p id="error" role="alert"></p>
+  </article>
+</main>
+<dialog id="edit"><h2 id="editTitle"></h2>
+  <select id="operation" aria-label="操作">
+    <option value="category:create">新建分类</option><option value="category:set">设置已有分类</option>
+    <option value="category:clear">清除分类</option><option value="tag:create">新建标签</option>
+    <option value="tag:attach">添加已有标签</option><option value="tag:detach">移除标签</option>
+  </select>
+  <input id="name" maxlength="80" placeholder="填写名称" aria-label="名称">
+  <p id="hint"></p><button id="save" class="primary">确定</button> <button id="close">取消</button>
+</dialog>
+<script src="/app.js"></script>
+</html>

@@ -96,17 +96,18 @@ def test_checkup_healthy_library_no_error_and_no_leak(capsys, tmp_path):
     result = checkup_mod.cmd_checkup(ns_checkup(tmp_path / "libs", deep=True))
     assert result["operation"] == "checkup"
     assert result["library_id"] == library_id
-    assert result["format_version"] == 2
+    assert result["format_version"] == 3
     assert result["generated_at"]
     assert result["status"] in {"ok", "warning"}
     assert result["summary"]["errors"] == 0
-    assert result["summary"]["checks"] == len(result["checks"]) == 13
+    assert result["summary"]["checks"] == len(result["checks"]) == 16
     assert (result["summary"]["errors"] + result["summary"]["warnings"]
-            + result["summary"]["infos"] == 13)
+            + result["summary"]["infos"] == 16)
     checks = by_id(result)
     for expected in ("sqlite_integrity", "format_version", "message_integrity", "coverage",
                      "pending_review", "images_missing_failed", "image_objects", "page_health",
-                     "search_index", "runs_sources", "orphan_files", "space_recovery"):
+                     "search_index", "runs_sources", "orphan_files", "space_recovery",
+                     "media_missing_failed", "media_objects", "media_orphans"):
         assert expected in checks
     assert all(item["severity"] != "error" for item in result["checks"])
     for item in result["checks"]:

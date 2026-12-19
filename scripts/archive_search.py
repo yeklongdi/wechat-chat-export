@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from archive_schema import (
     ArchiveError, SHANGHAI, ensure_private_dir, iso_ts, now_iso,
 )
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 SEARCH_DB = "search.sqlite3"
 MAX_QUERY_CHARS = 200
 MAX_LIMIT = 200
@@ -44,8 +45,14 @@ CREATE TABLE IF NOT EXISTS docs (
   reference_text TEXT NOT NULL DEFAULT '',
   forward_text TEXT NOT NULL DEFAULT '',
   card_text TEXT NOT NULL DEFAULT '',
+  original_text TEXT NOT NULL DEFAULT '',
+  media_text TEXT NOT NULL DEFAULT '',
+  transcript_text TEXT NOT NULL DEFAULT '',
+  media_kinds TEXT NOT NULL DEFAULT '',
+  media_statuses TEXT NOT NULL DEFAULT '',
   search_text TEXT NOT NULL DEFAULT '',
-  content_hash TEXT NOT NULL DEFAULT ''
+  content_hash TEXT NOT NULL DEFAULT '',
+  source_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_docs_chat_time ON docs(chat_id, timestamp);
 """
@@ -143,12 +150,95 @@ def _fields(payload: dict) -> dict:
     card = payload.get("app_message") if isinstance(payload.get("app_message"), dict) else {}
     card_text = " ".join(_text(card.get(key)) for key in (
         "label", "title", "description", "source", "url", "file_name") if _text(card.get(key)))
-    search_text = "\n".join(part for part in (content, reference_text, forward_text, card_text) if part)
+    original_text = "\n".join(part for part in (content, reference_text, forward_text, card_text) if part)
     return {"content": content, "reference_text": reference_text, "forward_text": forward_text,
-            "card_text": card_text, "search_text": search_text}
+            "card_text": card_text, "original_text": original_text, "search_text": original_text}
 
 
-def _doc_from_row(row, chat_key: str) -> dict:
+def _table_exists(con: sqlite3.Connection, name: str) -> bool:
+    try:
+        return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _media_maps(archive_con: sqlite3.Connection) -> dict[int, dict]:
+    """读取消息媒体引用，生成搜索用文本、类型与状态集合。"""
+    if not _table_exists(archive_con, "message_media"):
+        return {}
+    ready = set()
+    if _table_exists(archive_con, "media_derivatives"):
+        ready = {row[0] for row in archive_con.execute(
+            "SELECT source_sha256 FROM media_derivatives WHERE status='ready' AND spec LIKE 'audio/wav%'")}
+    rows = archive_con.execute(
+        "SELECT mm.message_id,mm.kind,mm.original_name,mm.archive_status,mm.reason,"
+        "mm.preferred_sha256,mo.container FROM message_media mm "
+        "LEFT JOIN media_objects mo ON mo.sha256=mm.preferred_sha256 ORDER BY mm.id"
+    ).fetchall()
+    grouped: dict[int, dict] = {}
+    for row in rows:
+        kind = row["kind"] or ""
+        archive_status = row["archive_status"] or ""
+        container = (row["container"] or "").lower()
+        if archive_status != "saved":
+            playback = "missing" if archive_status == "missing" else (
+                "failed" if archive_status == "failed" else "review")
+        elif kind == "file":
+            playback = "not_applicable"
+        elif kind == "voice":
+            if container in {"wav", "mp3", "ogg", "flac"}:
+                playback = "playable"
+            elif container in {"amr", "amr-wb"}:
+                playback = "playable" if row["preferred_sha256"] in ready else "not_generated"
+            else:
+                playback = "unsupported"
+        elif kind == "video":
+            playback = "playable" if container == "mp4" else "unsupported"
+        else:
+            playback = "unsupported"
+        item = grouped.setdefault(int(row["message_id"]), {
+            "kinds": [], "statuses": [], "parts": []})
+        if kind and kind not in item["kinds"]:
+            item["kinds"].append(kind)
+        for status in (archive_status, playback):
+            if status and status not in item["statuses"]:
+                item["statuses"].append(status)
+        text = " ".join(part for part in (row["original_name"], kind, archive_status,
+                                          row["reason"], container, playback) if part)
+        if text:
+            item["parts"].append(text)
+    for item in grouped.values():
+        item["media_text"] = "\n".join(item["parts"])
+        item["media_kinds"] = ",".join(item["kinds"])
+        item["media_statuses"] = ",".join(item["statuses"])
+    return grouped
+
+
+def _transcript_maps(archive_con: sqlite3.Connection) -> dict[int, str]:
+    """读取人工修订优先的转写文本；AI 扩展表不存在时返回空。"""
+    if not _table_exists(archive_con, "message_transcriptions"):
+        return {}
+    try:
+        rows = archive_con.execute(
+            "SELECT mm.message_id, COALESCE(NULLIF(mt.manual_text,''), mt.auto_text, '') AS text "
+            "FROM message_transcriptions mt JOIN message_media mm ON mm.id=mt.message_media_id"
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return {}
+    return {int(row["message_id"]): (row["text"] or "") for row in rows if (row["text"] or "")}
+
+
+def _source_hash(content_hash: str, media: dict | None, transcript: str) -> str:
+    raw = "\0".join((content_hash or "",
+                     (media or {}).get("media_text", ""),
+                     (media or {}).get("media_kinds", ""),
+                     (media or {}).get("media_statuses", ""),
+                     transcript or ""))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _doc_from_row(row, chat_key: str, media_map: dict | None = None,
+                  transcript_map: dict | None = None) -> dict:
     try:
         payload = json.loads(row["payload"])
         if not isinstance(payload, dict):
@@ -156,13 +246,18 @@ def _doc_from_row(row, chat_key: str) -> dict:
     except (ValueError, TypeError):
         payload = {}
     # 绝大多数消息只有正文；避免为每条普通文本构造引用/转发/卡片中间结构。
+    media = (media_map or {}).get(int(row["id"])) or {}
+    transcript = (transcript_map or {}).get(int(row["id"]), "")
     if (not payload.get("reference") and not payload.get("forwarded_messages")
-            and not payload.get("app_message")):
+            and not payload.get("app_message") and not media and not transcript):
         content = _text(payload.get("content"))
         fields = {"content": content, "reference_text": "", "forward_text": "",
-                  "card_text": "", "search_text": content}
+                  "card_text": "", "original_text": content, "search_text": content}
     else:
         fields = _fields(payload)
+    media_text = media.get("media_text", "")
+    original_text = "\n".join(part for part in (fields.get("original_text", ""), media_text) if part)
+    search_text = "\n".join(part for part in (original_text, transcript) if part)
     return {
         "message_id": row["id"], "chat_id": row["chat_id"], "chat_key": chat_key,
         "server_id": row["server_id"] or "", "timestamp": int(row["timestamp"]),
@@ -171,12 +266,18 @@ def _doc_from_row(row, chat_key: str) -> dict:
         "display_sender": _text(payload.get("display_sender")) or _text(payload.get("sender")) or "未记录的发送方",
         "type": _text(payload.get("type")), "local_type": _text(payload.get("local_type")),
         "kind": _kind(payload), "content_hash": row["content_hash"], **fields,
+        "original_text": original_text, "media_text": media_text,
+        "transcript_text": transcript, "media_kinds": media.get("media_kinds", ""),
+        "media_statuses": media.get("media_statuses", ""), "search_text": search_text,
+        "source_hash": _source_hash(row["content_hash"], media, transcript),
     }
 
 
 _DOC_COLUMNS = ("message_id", "chat_id", "chat_key", "server_id", "timestamp", "sender",
                 "sender_username", "sender_role", "display_sender", "type", "local_type", "kind",
-                "content", "reference_text", "forward_text", "card_text", "search_text", "content_hash")
+                "content", "reference_text", "forward_text", "card_text", "original_text",
+                "media_text", "transcript_text", "media_kinds", "media_statuses",
+                "search_text", "content_hash", "source_hash")
 
 
 def _insert_docs(con: sqlite3.Connection, docs: list[dict], fts_mode: str, *, fresh: bool = False) -> None:
@@ -215,11 +316,13 @@ def _chat_keys(archive_con: sqlite3.Connection) -> dict[int, str]:
 
 def _all_docs(archive_con: sqlite3.Connection) -> list[dict]:
     keys = _chat_keys(archive_con)
+    media_map = _media_maps(archive_con)
+    transcript_map = _transcript_maps(archive_con)
     rows = archive_con.execute(
         "SELECT id,chat_id,server_id,timestamp,payload,content_hash FROM messages "
         "ORDER BY chat_id,timestamp,id"
     )
-    return [_doc_from_row(row, keys.get(row["chat_id"], "")) for row in rows]
+    return [_doc_from_row(row, keys.get(row["chat_id"], ""), media_map, transcript_map) for row in rows]
 
 
 def _build_temp(archive_con: sqlite3.Connection, lib_dir: Path, *, now: str,
@@ -231,6 +334,8 @@ def _build_temp(archive_con: sqlite3.Connection, lib_dir: Path, *, now: str,
     try:
         _create_schema(con, fts_mode)
         keys = _chat_keys(archive_con)
+        media_map = _media_maps(archive_con)
+        transcript_map = _transcript_maps(archive_con)
         if chat_ids is None:
             rows = archive_con.execute(
                 "SELECT id,chat_id,server_id,timestamp,payload,content_hash FROM messages "
@@ -242,7 +347,7 @@ def _build_temp(archive_con: sqlite3.Connection, lib_dir: Path, *, now: str,
                 f"WHERE chat_id IN ({marks}) ORDER BY chat_id,timestamp,id", chat_ids)
         batch: list[dict] = []
         for row in rows:
-            batch.append(_doc_from_row(row, keys.get(row["chat_id"], "")))
+            batch.append(_doc_from_row(row, keys.get(row["chat_id"], ""), media_map, transcript_map))
             if len(batch) >= 1000:
                 _insert_docs(con, batch, fts_mode, fresh=True)
                 batch.clear()
@@ -327,11 +432,18 @@ def sync_index(archive_con: sqlite3.Connection, lib_dir, *, now: str | None = No
             return {"status": "ok", "operation": "reindex", "rebuilt": False, "changed": False,
                     "mode": fts_mode, "doc_count": current_count,
                     "elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
-        existing = {row["message_id"]: (row["chat_id"], row["content_hash"])
-                    for row in con.execute("SELECT message_id,chat_id,content_hash FROM docs")}
+        existing = {row["message_id"]: (row["chat_id"], row["source_hash"])
+                    for row in con.execute("SELECT message_id,chat_id,source_hash FROM docs")}
         keys = _chat_keys(archive_con)
-        current = {row["id"]: (row["chat_id"], row["content_hash"])
-                   for row in archive_con.execute("SELECT id,chat_id,content_hash FROM messages")}
+        media_map = _media_maps(archive_con)
+        transcript_map = _transcript_maps(archive_con)
+        current = {}
+        for row in archive_con.execute("SELECT id,chat_id,content_hash FROM messages"):
+            current[row["id"]] = (
+                row["chat_id"],
+                _source_hash(row["content_hash"], media_map.get(row["id"]),
+                             transcript_map.get(row["id"], "")),
+            )
         deleted = [mid for mid in existing if mid not in current]
         changed_ids = [mid for mid, value in current.items() if existing.get(mid) != value]
         if not deleted and not changed_ids:
@@ -352,7 +464,8 @@ def sync_index(archive_con: sqlite3.Connection, lib_dir, *, now: str | None = No
             rows = archive_con.execute(
                 f"SELECT id,chat_id,server_id,timestamp,payload,content_hash FROM messages WHERE id IN ({marks})",
                 changed_ids)
-            docs = [_doc_from_row(row, keys.get(row["chat_id"], "")) for row in rows]
+            docs = [_doc_from_row(row, keys.get(row["chat_id"], ""), media_map, transcript_map)
+                    for row in rows]
             _insert_docs(con, docs, fts_mode)
         _set_meta(con, {"revision": info["revision"], "built_at": now,
                         "message_count": len(current),
@@ -478,7 +591,8 @@ def _snippet(text: str, terms: list[str], width: int = 220) -> str:
 
 
 def _matched_fields(doc, terms: list[str]) -> list[str]:
-    labels = (("content", "正文"), ("reference_text", "引用"), ("forward_text", "转发"), ("card_text", "卡片"))
+    labels = (("content", "正文"), ("reference_text", "引用"), ("forward_text", "转发"),
+              ("card_text", "卡片"), ("media_text", "媒体"), ("transcript_text", "转写"))
     found = []
     for key, label in labels:
         value = (doc[key] or "").casefold()
@@ -514,7 +628,8 @@ def focus_for_message(archive_con: sqlite3.Connection, chat_db_id: int, message_
 def search(archive_con: sqlite3.Connection, lib_dir, *, query: str, chat_ids: list[int] | None = None,
            sender: str | None = None, type_: str | None = None, start: int | None = None,
            end: int | None = None, limit: int = 50, offset: int = 0, sort: str = "relevance",
-           ensure: bool = True) -> dict:
+           media_kind: str | None = None, media_status: str | None = None,
+           source: str = "all", ensure: bool = True) -> dict:
     """跨会话搜索。chat_ids 为 None 表示全库；空列表表示无匹配。"""
     query = (query or "").strip()
     if not query:
@@ -527,19 +642,28 @@ def search(archive_con: sqlite3.Connection, lib_dir, *, query: str, chat_ids: li
         raise ArchiveError("search", "invalid_arguments", "分页偏移不合法", "offset 取非负整数")
     if sort not in {"relevance", "time"}:
         raise ArchiveError("search", "invalid_arguments", "排序方式不合法", "使用 relevance 或 time")
+    if source not in {"all", "original", "transcript"}:
+        raise ArchiveError("search", "invalid_arguments", "搜索范围不合法", "使用 all/original/transcript")
+    if media_kind is not None and media_kind not in {"voice", "video", "file"}:
+        raise ArchiveError("search", "invalid_arguments", "媒体类型不合法", "使用 voice/video/file")
+    if media_status is not None and media_status not in {
+            "saved", "missing", "failed", "review", "not_requested",
+            "playable", "unsupported", "not_generated", "not_applicable"}:
+        raise ArchiveError("search", "invalid_arguments", "媒体状态不合法", "使用 saved/missing/failed/review/playable/unsupported")
     if start is not None and end is not None and start >= end:
         raise ArchiveError("search", "invalid_arguments", "时间范围无效", "开始时间必须早于结束时间")
     if chat_ids is not None and not chat_ids:
         idx = ensure_index(archive_con, lib_dir) if ensure else index_status(archive_con, lib_dir)
         return {"status": "ok", "operation": "search", "query": query, "total": 0,
                 "limit": limit, "offset": offset, "mode": idx.get("mode", ""),
-                "results": [], "chat_counts": [], "index": idx}
+                "source": source, "results": [], "chat_counts": [], "index": idx}
     idx = ensure_index(archive_con, lib_dir) if ensure else index_status(archive_con, lib_dir)
     mode = idx.get("mode", "like")
     if mode not in {"fts5-trigram", "like"}:
         mode = "like"
     terms = _terms(query)
-    use_fts = mode == "fts5-trigram" and bool(terms) and all(len(term) >= 3 for term in terms)
+    use_fts = (source == "all" and mode == "fts5-trigram" and bool(terms)
+               and all(len(term) >= 3 for term in terms))
     target = index_path(lib_dir)
     con = _connect(target, readonly=True)
     try:
@@ -551,8 +675,10 @@ def search(archive_con: sqlite3.Connection, lib_dir, *, query: str, chat_ids: li
             conditions.append("docs_fts MATCH ?")
             params.append(" AND ".join(_fts_phrase(term) for term in terms))
         else:
+            text_column = "d.original_text" if source == "original" else (
+                "d.transcript_text" if source == "transcript" else "d.search_text")
             for term in terms:
-                conditions.append("d.search_text LIKE ? ESCAPE '\\'")
+                conditions.append(f"{text_column} LIKE ? ESCAPE '\\'")
                 params.append(_like_pattern(term))
         if chat_ids is not None:
             marks = ",".join("?" for _ in chat_ids)
@@ -574,6 +700,12 @@ def search(archive_con: sqlite3.Connection, lib_dir, *, query: str, chat_ids: li
         if end is not None:
             conditions.append("d.timestamp<?")
             params.append(int(end))
+        if media_kind:
+            conditions.append("instr(','||d.media_kinds||',', ','||?||',')>0")
+            params.append(media_kind)
+        if media_status:
+            conditions.append("instr(','||d.media_statuses||',', ','||?||',')>0")
+            params.append(media_status)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         total = con.execute(f"SELECT COUNT(*) FROM {from_sql}{where}", params).fetchone()[0]
         chat_rows = con.execute(
@@ -613,10 +745,13 @@ def search(archive_con: sqlite3.Connection, lib_dir, *, query: str, chat_ids: li
             "sender_username": doc["sender_username"], "sender_role": doc["sender_role"],
             "type": doc["type"], "kind": doc["kind"], "snippet": snippet,
             "matched_field": field, "matched_fields": matched,
+            "media_kinds": doc["media_kinds"], "media_statuses": doc["media_statuses"],
+            "has_transcript": bool(doc["transcript_text"]),
+            "transcript_snippet": _snippet(doc["transcript_text"], terms) if doc["transcript_text"] else "",
         })
     return {"status": "ok", "operation": "search", "query": query, "total": total,
             "limit": limit, "offset": offset, "mode": "fts5-trigram" if use_fts else "like",
-            "results": results, "chat_counts": chat_counts, "index": idx}
+            "source": source, "results": results, "chat_counts": chat_counts, "index": idx}
 
 
 def reindex(archive_con: sqlite3.Connection, lib_dir, *, chat_ids: list[int] | None = None,

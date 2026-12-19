@@ -40,7 +40,7 @@ def test_migrate_cli_dry_run_apply_and_noop(capsys, tmp_path):
     code, dry = run(capsys, "migrate", "--root", tmp_path / "libs", "--dry-run")
     assert code == 0 and dry["status"] == "ok"
     assert dry["dry_run"] is True and dry["needs_migration"] is True
-    assert dry["current_format"] == 1 and dry["target_format"] == 2
+    assert dry["current_format"] == 1 and dry["target_format"] == 3
     assert dry["recovery_required"] is True
     assert "categories" in dry["pending_changes"]
     con = schema.open_library(lib_dir)
@@ -55,8 +55,8 @@ def test_migrate_cli_dry_run_apply_and_noop(capsys, tmp_path):
     assert applied["recovery_id"].startswith("rec_") and applied["run_id"]
     con = schema.open_library(lib_dir)
     try:
-        assert schema.library_info(con)["format_version"] == 2
-        assert int(con.execute("PRAGMA user_version").fetchone()[0]) == 2
+        assert schema.library_info(con)["format_version"] == 3
+        assert int(con.execute("PRAGMA user_version").fetchone()[0]) == 3
         assert con.execute("SELECT COUNT(*) FROM categories").fetchone()[0] == 0
         run_row = con.execute("SELECT operation,status FROM runs WHERE run_id=?",
                               (applied["run_id"],)).fetchone()
@@ -138,7 +138,7 @@ def test_stats_checkup_repair_cli_smoke(capsys, tmp_path):
 
     code, checked = run(capsys, "checkup", "--root", tmp_path / "libs", "--json")
     assert code == 0 and checked["status"] == "ok"
-    assert len(checked["checks"]) == 13
+    assert len(checked["checks"]) == 16
     code, dry = run(capsys, "repair", "--root", tmp_path / "libs", "--dry-run")
     assert code == 0 and dry["status"] == "ok" and dry["dry_run"] is True
     code, applied = run(capsys, "repair", "--root", tmp_path / "libs", "--apply")

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; media-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
 <meta http-equiv="x-dns-prefetch-control" content="off">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -80,6 +80,19 @@ button.quote:hover:enabled { background: #E5E5E5; }
 .card button.toggle { margin-top: 8px; width: 100%; }
 .card.open { width: 76%; }
 .entry { margin-top: 10px; padding-top: 8px; border-top: 1px solid #E5E5E5; }
+.media-list { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.media-item { border: 1px solid #E5E5E5; border-radius: 5px; padding: 8px 10px; background: #FAFAFA; min-width: min(420px, 100%); }
+.mine .media-item { background: #FFFFFF; }
+.media-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.media-meta, .media-status { font-size: 12px; color: #666666; }
+.media-item audio, .media-item video { display: block; width: 100%; max-width: 100%; margin: 7px 0 3px; }
+.media-item video { max-height: 360px; background: #111111; }
+.media-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; }
+.media-actions button, .media-actions a { font-size: 12px; }
+.media-status.warn { color: #925000; }
+.media-status.ok { color: #1B6E3A; }
+.media-file { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.media-file a { font-weight: 600; }
 .empty { text-align: center; padding: 52px 0; }
 footer { justify-content: center; padding-bottom: 30px; }
 dialog {
@@ -132,6 +145,10 @@ dialog[open] { display: flex; flex-direction: column; }
       <option value="forward">合并转发</option><option value="card">卡片与文件</option>
       <option value="system">系统消息</option>
     </select>
+    <select id="media-kind" aria-label="媒体类型">
+      <option value="">全部媒体</option><option value="voice">语音</option>
+      <option value="video">视频</option><option value="file">文件</option>
+    </select>
     <select id="date" aria-label="跳转日期"><option value="">跳转日期</option></select>
     <button id="reset">重置</button>
   </div>
@@ -153,10 +170,18 @@ const byId = id => document.getElementById(id);
 const {messages, group} = JSON.parse(byId("chat-data").textContent);
 const list = byId("messages"), query = byId("query"), sender = byId("sender");
 const kind = byId("kind"), date = byId("date"), hits = byId("hits");
+const mediaKind = byId("media-kind");
+window.__probeErrors = [];
 const pageSize = 200;
 const originals = new Map(), senders = new Map(), dates = new Map();
 const params = new URLSearchParams(location.search);
 const readerMode = params.get("reader") === "1";
+function assetUrl(path) {
+  if (!path || !readerMode) return path;
+  const token = params.get("token") || "";
+  if (!token) return path;
+  return path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
+}
 if (readerMode) {
   const back = document.createElement("a"), token = params.get("token") || "";
   back.id = "back";
@@ -281,18 +306,103 @@ function picture(row) {
     byId("unavailable").textContent = "打开网页后发现 " + unreadable.size + " 个图片文件无法显示，请检查 images 文件夹。";
     button.replaceWith(element("div", "placeholder", "[图片无法显示]"));
   };
-  img.src = path;
+  img.src = assetUrl(path);
   button.append(img, label("caption", row.content, "span"));
   button.onclick = () => {
     const full = element("img");
     full.alt = row.content;
-    full.src = path;
+    full.src = assetUrl(path);
     stage.classList.remove("actual");
     zoom.textContent = "原比例";
     stage.replaceChildren(full);
     lightbox.showModal();
   };
   return button;
+}
+
+function mediaSize(value) {
+  const n = Number(value || 0);
+  if (n >= 1048576) return (n / 1048576).toFixed(2) + " MiB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " KiB";
+  return n + " B";
+}
+function mediaStatus(m) {
+  if (m.archive_status === "saved") {
+    if (m.kind === "file") return "已保存 · 可下载";
+    if (m.playback_status === "playable") return "已保存 · 可播放";
+    if (m.playback_status === "not_generated") return "已保存 · 播放副本未生成";
+    if (m.playback_status === "failed") return "已保存 · 播放副本生成失败";
+    return "已保存 · 暂不支持内播";
+  }
+  if (m.archive_status === "missing") return "本机来源缺失";
+  if (m.archive_status === "review") return "待核对（未自动挂接）";
+  if (m.archive_status === "not_requested") return "未请求归档";
+  return "归档失败";
+}
+function bindMedia(el) {
+  el.addEventListener("play", () => {
+    document.querySelectorAll("audio,video").forEach(other => {
+      if (other !== el && !other.paused) other.pause();
+    });
+  });
+  el.addEventListener("error", () => {
+    window.__probeErrors.push((el.id || "media") + ":media_error");
+  });
+}
+function mediaBlock(row) {
+  const box = element("div", "media-list");
+  for (const m of row.media || []) {
+    const item = element("div", "media-item");
+    item.dataset.kind = m.kind; item.dataset.id = m.id;
+    const head = element("div", "media-head");
+    head.append(element("strong", "", m.original_name || (m.kind === "voice" ? "语音" : m.kind === "video" ? "视频" : "文件")));
+    const meta = [m.kind === "voice" ? "语音" : m.kind === "video" ? "视频" : "文件", mediaSize(m.bytes)];
+    if (m.duration_ms) meta.push((m.duration_ms / 1000).toFixed(1) + " 秒");
+    if (m.container) meta.push(m.container);
+    if (m.sha256) meta.push("SHA " + m.sha256.slice(0, 8));
+    head.append(element("span", "media-meta", meta.join(" · ")));
+    item.append(head);
+    const status = element("div", "media-status " + (m.archive_status === "saved" ? "ok" : "warn"), mediaStatus(m));
+    item.append(status);
+    if (m.archive_status === "saved" && m.kind !== "file" && m.playback_status === "playable" && m.playback_path) {
+      const el = element(m.kind === "voice" ? "audio" : "video");
+      el.id = m.kind + "-" + m.id;
+      el.controls = true; el.preload = "none";
+      el.src = assetUrl(m.playback_path);
+      el.dataset.kind = m.kind; el.dataset.id = m.id;
+      bindMedia(el);
+      item.append(el);
+      const actions = element("div", "media-actions");
+      const play = element("button", "", "播放"); play.type = "button";
+      play.onclick = () => { const p = el.play(); if (p && p.catch) p.catch(e => window.__probeErrors.push("play:" + e.name)); };
+      const pause = element("button", "", "暂停"); pause.type = "button"; pause.onclick = () => el.pause();
+      actions.append(play, pause);
+      if (m.download_path) {
+        const a = element("a", "", "下载原件"); a.href = assetUrl(m.download_path); a.download = m.original_name || ""; actions.append(a);
+      }
+      item.append(actions);
+    } else if (m.archive_status === "saved" && m.kind === "file") {
+      const actions = element("div", "media-actions media-file");
+      if (m.download_path) {
+        const a = element("a", "", "下载 " + (m.original_name || "附件"));
+        a.href = assetUrl(m.download_path); a.download = m.original_name || "";
+        actions.append(a);
+      }
+      const copy = element("button", "", "复制文件名"); copy.type = "button";
+      copy.onclick = async () => {
+        try { await navigator.clipboard.writeText(m.original_name || ""); copy.textContent = "已复制"; }
+        catch { copy.textContent = "请手动复制"; }
+      };
+      actions.append(copy);
+      item.append(actions);
+    } else if (m.archive_status === "saved" && m.download_path) {
+      const actions = element("div", "media-actions");
+      const a = element("a", "", "下载原件"); a.href = assetUrl(m.download_path); a.download = m.original_name || ""; actions.append(a);
+      item.append(actions);
+    }
+    box.append(item);
+  }
+  return box;
 }
 
 function forward(card, row) {
@@ -355,10 +465,12 @@ function message(row, previous) {
   const bubble = element("div", "bubble");
   bubble.title = timeOf(row);
   if (row.kind === "forward" || row.kind === "card") {
-    bubble.classList.add("card");
+    if (!(row.media && row.media.length)) bubble.classList.add("card");
     if (row.kind === "forward") forward(bubble, row);
+    else if (row.media && row.media.length) bubble.append(mediaBlock(row));
     else share(bubble, row);
   } else if (row.kind === "image") bubble.append(picture(row));
+  else if (row.media && row.media.length) bubble.append(mediaBlock(row));
   else bubble.append(body(row.content));
   if (row.reference) bubble.append(quote(row.reference));
   line.append(bubble);
@@ -389,6 +501,7 @@ function matchesTerm(row, term) {
   const fields = [row.content, row.reference?.display_sender, row.reference?.content];
   if (row.kind === "card") fields.push(row.type, row.description, row.source, row.url);
   if (!row.kind) fields.push(row.display_sender, row.type);
+  if (row.media) for (const m of row.media) fields.push(m.original_name, m.kind, m.container, m.archive_status, m.playback_status);
   return fields.some(value => value && String(value).toLowerCase().includes(term))
     || row.forwarded_messages?.some(entry => matchesTerm(entry, term));
 }
@@ -407,9 +520,10 @@ function filter() {
   highlight = terms.length
     ? new RegExp(terms.map(term => term.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&")).join("|"), "gi")
     : null;
-  const author = sender.value, type = kind.value;
+  const author = sender.value, type = kind.value, media = mediaKind.value;
   results = messages.filter(row => (!author || row.author === Number(author))
-    && (!type || row.kind === type) && (!keyword || matches(row)));
+    && (!type || row.kind === type) && (!media || (row.media || []).some(m => m.kind === media))
+    && (!keyword || matches(row)));
   current = -1;
   countHits();
   byId("empty").hidden = results.length > 0;
@@ -418,7 +532,7 @@ function filter() {
   window.scrollTo(0, 0);
 }
 function reset() {
-  query.value = sender.value = kind.value = "";
+  query.value = sender.value = kind.value = mediaKind.value = "";
   filter();
 }
 let active, timeout;
@@ -453,7 +567,7 @@ function step(direction) {
   const from = current === -1 && direction < 0 ? 0 : current;
   jump((from + direction + results.length) % results.length);
 }
-query.oninput = sender.onchange = kind.onchange = filter;
+query.oninput = sender.onchange = kind.onchange = mediaKind.onchange = filter;
 query.onkeydown = event => {
   if (event.key === "Enter" && !event.isComposing) step(event.shiftKey ? -1 : 1);
 };

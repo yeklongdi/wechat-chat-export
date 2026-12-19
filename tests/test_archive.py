@@ -623,7 +623,12 @@ def test_rename_keeps_chat_id_and_same_name_groups_need_selection(capsys, tmp_pa
     assert code == 0
     chat_id = first["chats"][0]["chat_id"]
     page_path = Path(first["chats"][0]["page_file"])
-    b = make_export(tmp_path / "b", [msg(2, "第二条")], name="新群名")
+    # R08：名称依据必须严格晚于当前名称；这里用次日导出表示真实改名。
+    b = make_export(
+        tmp_path / "b",
+        [msg(2, "第二条", timestamp=int(schema.parse_iso("2023-11-16T12:00:00+08:00").timestamp()))],
+        name="新群名", start="2023-11-16T00:00:00+08:00", end="2023-11-17T00:00:00+08:00",
+    )
     code, second = run(capsys, "import", "--root", tmp_path / "libs", "--input", b, "--apply")
     assert code == 0 and second["chats"][0]["chat_id"] == chat_id
     assert Path(second["chats"][0]["page_file"]) == page_path

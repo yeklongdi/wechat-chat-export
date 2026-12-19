@@ -26,20 +26,33 @@ import archive_taxonomy as taxonomy
 import archive_web as web
 from archive_schema import ArchiveError, ensure_private_dir, iso_ts, now_iso, parse_iso
 from check_env import VERSION
-from export_paths import IMAGE_PATH, safe_path
+from export_paths import IMAGE_PATH, resource_file, safe_path
 
-READER_HTML = Path(__file__).with_name("reader.html")
+READER_HTML = resource_file("reader.html")
 STATE_FILE = "reader.state"
 MAX_QUERY_STRING = 4096
 MAX_BODY = 8192
 CHAT_ID_RE = re.compile(r"chat_[0-9a-f]{8}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 READER_CSP = ("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
-              "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
+              "media-src 'self'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
               "form-action 'none'; frame-ancestors 'none'")
 CHAT_CSP = ("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
-            "script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            "media-src 'self'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 CONTENT_TYPES = {"jpg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
+MEDIA_PATH_RE = re.compile(r"^media/(voice|video|files)/[^/\\]+$")
+MEDIA_CONTENT_TYPES = {
+    "wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg", "flac": "audio/flac",
+    "amr": "audio/amr", "amr-wb": "audio/amr", "mp4": "video/mp4", "webm": "video/webm",
+    "avi": "video/x-msvideo", "mov": "video/quicktime",
+}
+
+
+def _media_content_type(kind: str, container: str, ext: str = "") -> str:
+    if kind == "file":
+        return "application/octet-stream"
+    key = (container or ext or "").lower()
+    return MEDIA_CONTENT_TYPES.get(key, "application/octet-stream")
 
 
 def _query_one(query: dict, name: str, default: str = "") -> str:
@@ -75,6 +88,34 @@ def _parse_range(start_value: str, end_value: str) -> tuple[int | None, int | No
         raise ArchiveError("reader", "invalid_arguments", "时间范围格式无效", "使用 ISO 日期或时间") from exc
     if start is not None and end is not None and start >= end:
         raise ArchiveError("reader", "invalid_arguments", "时间范围无效", "开始时间必须早于结束时间")
+    return start, end
+
+
+def _parse_byte_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """解析单个 HTTP bytes Range；多区间、越界或非法值返回 ValueError。"""
+    if not header:
+        return None
+    raw = header.strip()
+    if not raw.startswith("bytes=") or "," in raw or size <= 0:
+        raise ValueError("invalid_range")
+    spec = raw[6:].strip()
+    if "-" not in spec:
+        raise ValueError("invalid_range")
+    start_text, end_text = spec.split("-", 1)
+    try:
+        if not start_text:
+            suffix = int(end_text)
+            if suffix <= 0:
+                raise ValueError("invalid_range")
+            start, end = max(0, size - suffix), size - 1
+        elif not end_text:
+            start, end = int(start_text), size - 1
+        else:
+            start, end = int(start_text), int(end_text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_range") from exc
+    if start < 0 or end < start or end >= size:
+        raise ValueError("invalid_range")
     return start, end
 
 
@@ -137,6 +178,9 @@ def _chat_card(con: sqlite3.Connection, chat, tax: dict) -> dict:
         "known_gaps": state.gaps_to_iso(stats_row["known_gaps"]),
         "unresolved_sender_count": stats_row["unresolved_sender_count"],
         "unresolved_reference_count": stats_row["unresolved_reference_count"],
+        "media_total": stats_row.get("media_total", 0), "media_saved": stats_row.get("media_saved", 0),
+        "media_missing": stats_row.get("media_missing", 0), "media_failed": stats_row.get("media_failed", 0),
+        "media_review": stats_row.get("media_review", 0),
         **images,
         "category": tax.get("category"), "tags": tax.get("tags", []),
     }
@@ -179,6 +223,65 @@ class ReaderHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if not head:
             self.wfile.write(body)
+
+    def _serve_file(self, path: Path, *, content_type: str, head: bool = False,
+                    cache: str = "private, max-age=3600", disposition: str = "",
+                    etag: str = "") -> None:
+        """流式返回受控对象，支持 HEAD、单区间 Range、206 与 416。"""
+        try:
+            size = path.stat().st_size
+        except OSError:
+            self._error(404, "media_not_found", "媒体对象不存在", head=head)
+            return
+        if_range = self.headers.get("If-Range", "")
+        selected = None
+        try:
+            if if_range and etag and if_range.strip() not in {etag, f'"{etag}"'}:
+                selected = None
+            else:
+                selected = _parse_byte_range(self.headers.get("Range"), size)
+        except ValueError:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", "0")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            return
+        if selected is None:
+            start, end, status = 0, size - 1, 200
+        else:
+            start, end, status = selected[0], selected[1], 206
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if etag:
+            self.send_header("ETag", f'"{etag}"')
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        if head or length <= 0:
+            return
+        try:
+            with path.open("rb") as stream:
+                stream.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = stream.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _json(self, status: int, payload: dict, *, head: bool = False) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -273,7 +376,13 @@ class ReaderHandler(BaseHTTPRequestHandler):
             self._images(query, head=head)
         elif path.startswith("/api/image/"):
             self._image(path[len("/api/image/"):], head=head)
-        elif path in {"/", "/images", "/stats", "/search"}:
+        elif path == "/api/media":
+            self._media(query, head=head)
+        elif path.startswith("/media/"):
+            self._media_file(path[len("/media/"):], head=head)
+        elif path.startswith("/download/"):
+            self._download(path[len("/download/"):], head=head)
+        elif path in {"/", "/images", "/media", "/stats", "/search"}:
             self._reader_page(head=head)
         elif path.startswith("/chat/"):
             self._chat_route(path, query, head=head)
@@ -384,6 +493,9 @@ class ReaderHandler(BaseHTTPRequestHandler):
                 con, self.server.lib_dir, query=q, chat_ids=allowed,
                 sender=_query_one(query, "sender") or None,
                 type_=_query_one(query, "type") or None,
+                media_kind=_query_one(query, "media_kind") or None,
+                media_status=_query_one(query, "media_status") or None,
+                source=_query_one(query, "source") or "all",
                 start=start, end=end, limit=limit, offset=offset, sort=sort,
             )
             tax = _taxonomy_map(con, info)
@@ -491,6 +603,146 @@ class ReaderHandler(BaseHTTPRequestHandler):
         finally:
             con.close()
 
+    def _media(self, query: dict, *, head: bool = False) -> None:
+        selector = _query_one(query, "chat")
+        kind = _query_one(query, "kind")
+        status = _query_one(query, "status")
+        keyword = _query_one(query, "q").strip().casefold()
+        start, end = _parse_range(_query_one(query, "start"), _query_one(query, "end"))
+        page = _parse_int(_query_one(query, "page"), "page", 1, 1, 100_000)
+        limit = _parse_int(_query_one(query, "limit"), "limit", 60, 1, 200)
+        if kind and kind not in {"voice", "video", "file"}:
+            raise ArchiveError("reader", "invalid_arguments", "媒体类型不合法", "使用 voice/video/file")
+        if status and status not in {"saved", "missing", "failed", "review", "not_requested",
+                                     "playable", "unsupported", "not_generated"}:
+            raise ArchiveError("reader", "invalid_arguments", "媒体状态不合法", "使用 saved/missing/failed/review/playable/unsupported")
+        con = self._open()
+        try:
+            info = schema.library_info(con)
+            chats = [state.resolve_chat(con, selector)] if selector else state.list_chats(con)
+            try:
+                import media_archive
+            except ImportError:
+                records = []
+            else:
+                archive = media_archive.MediaArchive(self.server.lib_dir, con=con, commit=False)
+                records = []
+                for chat in chats:
+                    records.extend(archive.records(chat["id"]))
+            items = []
+            for record in records:
+                if kind and record.get("kind") != kind:
+                    continue
+                archive_status = record.get("archive_status") or ""
+                playback_status = record.get("playback_status") or ""
+                if status and status not in {archive_status, playback_status}:
+                    continue
+                timestamp = int(record.get("timestamp") or 0)
+                if start is not None and timestamp < start:
+                    continue
+                if end is not None and timestamp >= end:
+                    continue
+                name = record.get("original_name") or ""
+                if keyword and keyword not in name.casefold():
+                    continue
+                message = con.execute(
+                    "SELECT m.id,m.server_id,m.timestamp,m.payload,c.id AS chat_db_id,c.chat_id,c.name AS chat_name "
+                    "FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.id=?",
+                    (record["message_id"],)).fetchone()
+                if message is None:
+                    continue
+                try:
+                    payload = json.loads(message["payload"])
+                except (TypeError, ValueError):
+                    payload = {}
+                sender = payload.get("display_sender") or payload.get("sender") or "未记录的发送方"
+                token_q = quote(self.server.token, safe="")
+                playback_sha = record.get("playback_sha256") or ""
+                preferred_sha = record.get("preferred_sha256") or ""
+                playback_url = ""
+                if record.get("playback_status") == "playable" and playback_sha:
+                    playback_url = f"/media/{playback_sha}?token={token_q}"
+                download_url = f"/download/{record['id']}?token={token_q}" if archive_status == "saved" else ""
+                items.append({
+                    "message_media_id": int(record["id"]), "message_id": int(record["message_id"]),
+                    "chat_id": message["chat_id"], "chat": message["chat_name"],
+                    "timestamp": timestamp, "time": iso_ts(timestamp), "sender": sender,
+                    "kind": record.get("kind") or "", "original_name": name,
+                    "archive_status": archive_status, "reason": record.get("reason") or "",
+                    "bytes": int(record.get("bytes") or 0),
+                    "duration_ms": record.get("duration_ms"),
+                    "sha256": preferred_sha, "container": record.get("container") or "",
+                    "playback_status": playback_status, "playback_sha256": playback_sha,
+                    "playback_container": record.get("playback_container") or "",
+                    "playback_url": playback_url, "download_url": download_url,
+                    "focus": search.focus_for_message(con, message["chat_db_id"], message["id"],
+                                                      message["server_id"], timestamp),
+                })
+            items.sort(key=lambda item: (item["timestamp"], item["message_media_id"]), reverse=True)
+            total = len(items)
+            pages = max(1, (total + limit - 1) // limit)
+            start_index = (page - 1) * limit
+            page_items = items[start_index:start_index + limit]
+            self._json(200, {"status": "ok", "operation": "media", "library_id": info["library_id"],
+                             "items": page_items, "total": total, "page": page, "limit": limit,
+                             "pages": pages, "has_more": page < pages},
+                       head=head)
+        finally:
+            con.close()
+
+    def _media_file(self, sha: str, *, head: bool = False) -> None:
+        if not SHA256_RE.fullmatch(sha):
+            self._error(404, "media_not_found", "媒体不存在", head=head)
+            return
+        con = self._open()
+        try:
+            row = con.execute(
+                "SELECT sha256,object_path,container,media_type FROM media_objects WHERE sha256=?",
+                (sha,)).fetchone()
+            referenced = con.execute(
+                "SELECT 1 FROM message_media WHERE preferred_sha256=? "
+                "UNION ALL SELECT 1 FROM media_derivatives WHERE sha256=? "
+                "UNION ALL SELECT 1 FROM page_media WHERE sha256=? LIMIT 1",
+                (sha, sha, sha)).fetchone()
+            if row is None or referenced is None:
+                self._error(404, "media_not_found", "媒体不存在", head=head)
+                return
+            path = self.server.lib_dir / row["object_path"]
+            if (not safe_path(self.server.lib_dir / "objects", path) or not path.is_file()):
+                self._error(404, "media_unavailable", "媒体对象缺失", "运行 checkup 查看详情", head=head)
+                return
+            content_type = _media_content_type(
+                "file" if row["media_type"] == "attachment" else row["media_type"],
+                row["container"] or "")
+            self._serve_file(path, content_type=content_type, head=head, etag=sha)
+        finally:
+            con.close()
+
+    def _download(self, raw_id: str, *, head: bool = False) -> None:
+        if not raw_id.isdigit():
+            self._error(404, "media_not_found", "附件不存在", head=head)
+            return
+        con = self._open()
+        try:
+            row = con.execute(
+                "SELECT mm.id,mm.original_name,mm.preferred_sha256,mo.object_path "
+                "FROM message_media mm JOIN media_objects mo ON mo.sha256=mm.preferred_sha256 "
+                "WHERE mm.id=? AND mm.archive_status='saved'", (int(raw_id),)).fetchone()
+            if row is None:
+                self._error(404, "media_not_found", "附件不存在", head=head)
+                return
+            path = self.server.lib_dir / row["object_path"]
+            if not safe_path(self.server.lib_dir / "objects", path) or not path.is_file():
+                self._error(404, "media_unavailable", "附件对象缺失", "运行 checkup 查看详情", head=head)
+                return
+            from media_store import safe_export_name
+            name = safe_export_name(row["original_name"], row["preferred_sha256"])
+            disposition = f"attachment; filename=\"download.bin\"; filename*=UTF-8''{quote(name, safe='')}"
+            self._serve_file(path, content_type="application/octet-stream", head=head,
+                             disposition=disposition, etag=row["preferred_sha256"])
+        finally:
+            con.close()
+
     def _chat_route(self, path: str, query: dict, *, head: bool = False) -> None:
         rest = path[len("/chat/"):]
         parts = rest.split("/")
@@ -517,6 +769,9 @@ class ReaderHandler(BaseHTTPRequestHandler):
             return
         if len(parts) == 4 and parts[1] == "images":
             self._serve_chat_image(chat_key, "images/" + parts[2] + "/" + parts[3], head=head)
+            return
+        if len(parts) >= 3 and parts[1] == "media":
+            self._serve_chat_media(chat_key, "media/" + "/".join(parts[2:]), head=head)
             return
         self._error(404, "not_found", "页面不存在", head=head)
 
@@ -556,6 +811,38 @@ class ReaderHandler(BaseHTTPRequestHandler):
             ext = target.suffix.lower().lstrip(".")
             self._send(200, target.read_bytes(), CONTENT_TYPES.get(ext, "application/octet-stream"),
                        cache="private, max-age=3600", head=head)
+        finally:
+            con.close()
+
+    def _serve_chat_media(self, chat_key: str, relative: str, *, head: bool = False) -> None:
+        if not MEDIA_PATH_RE.fullmatch(relative):
+            self._error(404, "media_not_found", "媒体不存在", head=head)
+            return
+        con = self._open()
+        try:
+            row = con.execute(
+                "SELECT pm.kind,pm.bytes,pm.sha256,mm.original_name,mo.container "
+                "FROM page_media pm JOIN chats c ON c.id=pm.chat_id "
+                "JOIN message_media mm ON mm.id=pm.message_media_id "
+                "JOIN media_objects mo ON mo.sha256=pm.sha256 "
+                "WHERE c.chat_id=? AND pm.relative_path=?", (chat_key, relative)).fetchone()
+            if row is None:
+                self._error(404, "media_not_found", "媒体不存在", head=head)
+                return
+            directory = web.page_dir(self.server.lib_dir, chat_key)
+            target = directory / relative
+            if not safe_path(directory, target) or not target.is_file():
+                self._error(404, "media_not_found", "媒体不存在", head=head)
+                return
+            content_type = _media_content_type(row["kind"], row["container"] or "",
+                                               target.suffix.lower().lstrip("."))
+            disposition = ""
+            if row["kind"] == "file":
+                from media_store import safe_export_name
+                name = safe_export_name(row["original_name"], row["sha256"])
+                disposition = f"attachment; filename=\"download.bin\"; filename*=UTF-8''{quote(name, safe='')}"
+            self._serve_file(target, content_type=content_type, head=head,
+                             disposition=disposition, etag=row["sha256"])
         finally:
             con.close()
 

@@ -2,8 +2,20 @@
 from pathlib import Path
 import re
 import stat
+import sys
 
 IMAGE_PATH = re.compile(r"images/[0-9]{4,}_[a-f0-9]{12}\.(jpg|png|gif|webp)")
+
+
+def resource_file(name: str) -> Path:
+    """定位随程序分发的网页模板（源码运行或 PyInstaller 打包后均可）。"""
+    if getattr(sys, "frozen", False):
+        base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        for candidate in (base / "scripts", base / "_internal" / "scripts", base):
+            path = candidate / name
+            if path.is_file():
+                return path
+    return Path(__file__).resolve().parent / name
 
 
 def safe_path(root: Path, source: Path) -> bool:

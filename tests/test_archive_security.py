@@ -152,11 +152,11 @@ def test_old_v40_backup_restores_and_migrates(capsys, tmp_path):
     manifest = json.loads((tmp_path / "old-backup" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["format_version"] == 1
     code, restored = run(capsys, "restore", "--backup", tmp_path / "old-backup", "--root", tmp_path / "restored")
-    assert code == 0 and restored["source_format_version"] == 1 and restored["format_version"] == 2
+    assert code == 0 and restored["source_format_version"] == 1 and restored["format_version"] == 3
     restored_lib = Path(restored["library_dir"])
     con = schema.open_library(restored_lib)
     assert con.execute("SELECT COUNT(*) FROM categories").fetchone()[0] == 0
-    assert con.execute("SELECT format_version FROM library").fetchone()[0] == 2
+    assert con.execute("SELECT format_version FROM library").fetchone()[0] == 3
     con.close()
     code, verified = run(capsys, "verify", "--root", tmp_path / "restored")
     assert code == 0 and verified["status"] == "passed"

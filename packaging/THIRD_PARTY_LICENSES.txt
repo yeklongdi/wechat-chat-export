@@ -1,0 +1,5 @@
+Windows 本机网页测试包 · 组件说明
+Python 3.12 (PSF License)、SQLite (Public Domain)、PyInstaller 引导程序
+(GPLv2-or-later，含打包例外)、zstandard (BSD-3-Clause)。
+代码来源与附加声明见 THIRD_PARTY.md 和 licenses 目录。
+构建工具 Inno Setup 及浏览器 Chrome 不随包分发。无模型、AI 引擎、FFmpeg 或 Tk 桌面程序。

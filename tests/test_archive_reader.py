@@ -95,7 +95,7 @@ def test_reader_meta_chats_filters_and_search(reader_server):
     server, lib_dir, _data = reader_server
     status, headers, meta = _json(server, "/api/meta")
     assert status == 200 and meta["status"] == "ok"
-    assert meta["alias"] == "阅读器测试库" and meta["format_version"] == 2
+    assert meta["alias"] == "阅读器测试库" and meta["format_version"] == 3
     assert meta["overview"]["chat_count"] == 3 and meta["overview"]["message_count"] == 7
     assert meta["overview"]["image_available"] == 1
     assert [item["name"] for item in meta["categories"]] == ["公司工作"]

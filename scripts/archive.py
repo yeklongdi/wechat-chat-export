@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import threading
 import time
 import uuid
 
@@ -59,10 +60,59 @@ def _require_current_format(con: sqlite3.Connection) -> None:
                            "先运行 archive.py migrate --dry-run 查看，再运行 archive.py migrate")
 
 
+# 桌面端等调用方可以注册协作式取消与进度回调；CLI 不注册时行为不变。
+# 取消只在安全点检查：提交前取消会回滚当前事务；提交后取消只停止网页/索引等派生步骤。
+_CALLBACK_STATE = threading.local()
+
+
+def set_cancel_check(check) -> None:
+    """注册返回 True 表示已请求取消的回调；传 None 清除。"""
+    _CALLBACK_STATE.cancel_check = check
+
+
+def set_progress_callback(callback) -> None:
+    """注册进度回调 callback(value: float, detail: dict)；传 None 清除。"""
+    _CALLBACK_STATE.progress_callback = callback
+
+
+def clear_callbacks() -> None:
+    _CALLBACK_STATE.cancel_check = None
+    _CALLBACK_STATE.progress_callback = None
+
+
+def _cancel_requested() -> bool:
+    check = getattr(_CALLBACK_STATE, "cancel_check", None)
+    if check is None:
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        return False
+
+
+def _check_cancel(stage: str = "") -> None:
+    if _cancel_requested():
+        raise ArchiveError("cancelled", "cancelled", "操作已取消",
+                           "提交前取消不会写入；提交后取消只停止后续网页/索引派生，可重新运行")
+
+
+def _progress(value: float, detail: dict | None = None, **extra) -> None:
+    callback = getattr(_CALLBACK_STATE, "progress_callback", None)
+    if callback is None:
+        return
+    payload = dict(detail or {})
+    payload.update(extra)
+    try:
+        callback(max(0.0, min(1.0, float(value))), payload)
+    except Exception:
+        pass
+
+
 # 只有会改变消息/会话内容的写命令才自动同步搜索索引。migrate、repair、
 # rebuild-page、category、tag 不改搜索文档；repair --search-index 自己负责
 # 重建，失败时也不应被这里的自动重试掩盖。
-WRITE_OPERATIONS = {"import", "bind", "update", "backfill", "retry-images", "resolve"}
+WRITE_OPERATIONS = {"import", "bind", "update", "backfill", "retry-images", "retry-media", "resolve"}
+MEDIA_KINDS = ("voice", "video", "file")
 
 
 def _sync_search_after_write(args, result: dict) -> None:
@@ -91,6 +141,10 @@ def _sync_search_after_write(args, result: dict) -> None:
         return
     if result.get("status") not in {"complete", "partial", "restored", "ok"}:
         return
+    if _cancel_requested():
+        result["search_index"] = {"status": "stale", "changed": False,
+                                  "error": "cancelled_after_commit"}
+        return
     try:
         lib_dir, info, con = _context(args)
         try:
@@ -109,7 +163,7 @@ def _out(result: dict) -> dict:
 
 def _feedback(result: dict) -> dict:
     keys = ("operation", "write_status", "content_status", "page_status", "counts", "images",
-            "library_id", "chat_id", "message", "message_count", "html_exported", "verified")
+            "media", "library_id", "chat_id", "message", "message_count", "html_exported", "verified")
     return {key: result[key] for key in keys if key in result}
 
 
@@ -145,6 +199,28 @@ def _rename_chat(con: sqlite3.Connection, chat, name: str, now: str) -> bool:
     return True
 
 
+def _add_aliases(con: sqlite3.Connection, chat_id: int, current_name: str,
+                 names: list[str], now: str) -> list[str]:
+    """把未成为当前名称的旧名/冲突名加入去重别名，不改变当前名称。"""
+    row = con.execute("SELECT old_names FROM chats WHERE id=?", (chat_id,)).fetchone()
+    try:
+        old = json.loads(row["old_names"] or "[]") if row is not None else []
+    except (TypeError, ValueError):
+        old = []
+    if not isinstance(old, list):
+        old = []
+    added: list[str] = []
+    for name in names:
+        if (isinstance(name, str) and name and name != current_name
+                and name not in old and name not in added):
+            old.append(name)
+            added.append(name)
+    if added:
+        con.execute("UPDATE chats SET old_names=?,updated_at=? WHERE id=?",
+                    (json.dumps(old, ensure_ascii=False), now, chat_id))
+    return added
+
+
 def _import_source_reused(con, chat_id: int, pkg: "ImportInput") -> bool:
     source = con.execute(
         "SELECT status FROM sources WHERE chat_id=? AND kind='import' AND digest=?",
@@ -153,18 +229,131 @@ def _import_source_reused(con, chat_id: int, pkg: "ImportInput") -> bool:
     return source is not None and source["status"] == "complete"
 
 
-def _pending_import_inputs(con, chat_id: int | None, group: list["ImportInput"]) -> list["ImportInput"]:
-    if chat_id is None:
-        return list(group)
-    return [pkg for pkg in group if not _import_source_reused(con, chat_id, pkg)]
+def _source_meta(row) -> dict:
+    try:
+        meta = json.loads(row["meta"] or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
 
 
-def _import_display_name(con, chat_id: int | None, group: list["ImportInput"]) -> str:
-    """只有尚未处理完的输入才能改名；取其中声明范围最新的一份。"""
-    pending = _pending_import_inputs(con, chat_id, group)
+def _current_name_evidence(con, chat) -> int | None:
+    """返回当前名称已获采纳的最新时间依据（声明区间终点，非导入执行时间）。
+
+    新来源在 meta 中记录 chat_name/name_accepted；v4.3.1 及更早来源没有
+    chat_name，按保守策略视作支持当前名称，并以其 range_end 计。若来源
+    没有可用时间，再回退到 coverage 的最大终点。
+    """
+    times: list[int] = []
+    for row in con.execute(
+            "SELECT meta FROM sources WHERE chat_id=? AND status='complete'", (chat["id"],)):
+        meta = _source_meta(row)
+        end = meta.get("range_end")
+        if not isinstance(end, int) or isinstance(end, bool) or end <= 0:
+            continue
+        if "chat_name" in meta:
+            if not meta.get("name_accepted", True):
+                continue
+            if meta.get("chat_name") != chat["name"]:
+                continue
+        times.append(end)
+    if times:
+        return max(times)
+    row = con.execute("SELECT MAX(end_ts) FROM coverage WHERE chat_id=?", (chat["id"],)).fetchone()
+    end = row[0] if row is not None else None
+    return int(end) if isinstance(end, int) and not isinstance(end, bool) and end > 0 else None
+
+
+def _name_review(reason: str, message: str) -> dict:
+    return {"reason": reason, "message": message}
+
+
+def _plan_import_name(con, chat, group: list["ImportInput"]) -> dict:
+    """把名称判定与消息/媒体写入分开；预览与应用共用此计划。
+
+    只有尚未处理完的输入参与判定。以声明区间终点作为名称观察时间的保守
+    代理，只有严格晚于库内当前名称依据、且该时刻名称唯一时才改名。
+    """
+    if chat is None:
+        pending = list(group)
+        initial = max(enumerate(pending), key=lambda pair: (pair[1].range_end, pair[0]))[1]
+        name = initial.chat_name
+        aliases: list[str] = []
+        for pkg in pending:
+            if pkg.chat_name != name and pkg.chat_name not in aliases:
+                aliases.append(pkg.chat_name)
+        max_end = max(pkg.range_end for pkg in pending)
+        latest_names = {pkg.chat_name for pkg in pending if pkg.range_end == max_end}
+        review = None
+        if len(latest_names) > 1:
+            review = _name_review("same_period_name_conflict",
+                                  "同一时间依据下出现多个名称，已保留初始名称并加入别名，请复核")
+        return {"action": "initial", "name": name, "aliases": aliases, "review": review,
+                "pending": len(pending)}
+
+    current = chat["name"]
+    pending = [pkg for pkg in group if not _import_source_reused(con, chat["id"], pkg)]
     if not pending:
-        return ""
-    return max(enumerate(pending), key=lambda pair: (pair[1].range_end, pair[0]))[1].chat_name
+        return {"action": "none", "name": current, "aliases": [], "review": None, "pending": 0}
+    differing: list[str] = []
+    for pkg in pending:
+        if pkg.chat_name != current and pkg.chat_name not in differing:
+            differing.append(pkg.chat_name)
+    if not differing:
+        return {"action": "unchanged", "name": current, "aliases": [], "review": None,
+                "pending": len(pending)}
+    if chat["archive_start"] is not None or chat["continuous_until"] is not None:
+        return {"action": "needs_review", "name": current, "aliases": differing,
+                "review": _name_review("bound_chat_name_preserved",
+                                       "会话已绑定微信，历史导入不改当前名称；新名称已加入别名，请用 update 核对本机当前名称"),
+                "pending": len(pending)}
+    max_end = max(pkg.range_end for pkg in pending)
+    if max_end <= 0:
+        return {"action": "needs_review", "name": current, "aliases": differing,
+                "review": _name_review("name_time_unknown",
+                                       "输入没有可用的名称时间依据，已保留当前名称并加入别名，请复核"),
+                "pending": len(pending)}
+    latest_names = {pkg.chat_name for pkg in pending if pkg.range_end == max_end}
+    evidence = _current_name_evidence(con, chat)
+    if evidence is None:
+        if latest_names == {current}:
+            return {"action": "unchanged", "name": current, "aliases": [], "review": None,
+                    "pending": len(pending)}
+        return {"action": "needs_review", "name": current, "aliases": differing,
+                "review": _name_review("name_evidence_unknown",
+                                       "资料库缺少当前名称的时间依据，已保留当前名称并加入别名，请复核"),
+                "pending": len(pending)}
+    if max_end < evidence:
+        return {"action": "kept_historical", "name": current, "aliases": differing,
+                "review": None, "pending": len(pending)}
+    if max_end == evidence:
+        if latest_names == {current}:
+            return {"action": "unchanged", "name": current, "aliases": [], "review": None,
+                    "pending": len(pending)}
+        return {"action": "needs_review", "name": current, "aliases": differing,
+                "review": _name_review("same_period_name_conflict",
+                                       "同一时间依据下出现不同名称，已保留当前名称并加入别名，请复核"),
+                "pending": len(pending)}
+    if latest_names == {current}:
+        return {"action": "unchanged", "name": current, "aliases": [], "review": None,
+                "pending": len(pending)}
+    if len(latest_names) > 1:
+        return {"action": "needs_review", "name": current, "aliases": differing,
+                "review": _name_review("same_period_name_conflict",
+                                       "同一时间依据下出现多个名称，已保留当前名称并加入别名，请复核"),
+                "pending": len(pending)}
+    candidate = next(iter(latest_names))
+    return {"action": "renamed", "name": candidate,
+            "aliases": [name for name in differing if name != candidate],
+            "review": None, "pending": len(pending)}
+
+
+def _import_source_meta(pkg: "ImportInput", accepted: bool) -> str:
+    return json.dumps({
+        "range_start": pkg.range_start, "range_end": pkg.range_end,
+        "message_count": len(pkg.messages), "chat_name": pkg.chat_name,
+        "name_accepted": bool(accepted), "range_declared": bool(pkg.range_declared),
+    }, ensure_ascii=False)
 
 
 def _validate_import_groups(con, groups: dict[str, list["ImportInput"]]) -> None:
@@ -297,9 +486,256 @@ def _empty_images() -> dict:
 
 def _content_status(stats: dict) -> str:
     if (stats["pending_conflicts"] or stats["unresolved_reference_count"]
-            or stats.get("image_missing") or stats.get("image_failed")):
+            or stats.get("image_missing") or stats.get("image_failed")
+            or stats.get("media_missing") or stats.get("media_failed")
+            or stats.get("media_review")):
         return "partial"
     return "complete"
+
+
+def _parse_media_kinds(raw, *, default=()) -> set[str]:
+    if raw is None:
+        return set(default)
+    if isinstance(raw, (set, list, tuple)):
+        parts = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    invalid = [part for part in parts if part not in MEDIA_KINDS]
+    if invalid:
+        raise ArchiveError("arg_validate", "invalid_arguments",
+                           "媒体类型不合法：" + "、".join(invalid),
+                           "使用 voice,video,file，逗号分隔")
+    return set(parts)
+
+
+def _db_media_messages(con, chat_id: int, chat_username: str) -> list[dict]:
+    """把库内消息投影为媒体关联矩阵需要的稳定字段；不读取任何外部来源。"""
+    result = []
+    for row in con.execute(
+            "SELECT id,server_id,local_id,source_database,local_type,content,payload "
+            "FROM messages WHERE chat_id=? ORDER BY id", (chat_id,)):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            payload = {}
+        result.append({
+            "id": row["id"], "chat_username": chat_username,
+            "server_id": row["server_id"], "local_id": row["local_id"],
+            "source_database": row["source_database"], "local_type": row["local_type"],
+            "content": row["content"], "app_message": payload.get("app_message"),
+        })
+    return result
+
+
+def _media_matrix_for_pkg(con, pkg, media_kinds: set[str]) -> tuple[dict, list[dict]]:
+    import media_manifest
+    chat = con.execute("SELECT * FROM chats WHERE username=?", (pkg.chat_username,)).fetchone()
+    if chat is None:
+        return {"rows": [], "summary": {}, "objects": {}}, []
+    messages = _db_media_messages(con, chat["id"], chat["username"])
+    candidates = [candidate for candidate in pkg.media_candidates if candidate.get("kind") in media_kinds]
+    matrix = media_manifest.match_media(messages, candidates, hash_files=True)
+    for row in matrix.get("rows", []):
+        index = row.get("candidate_index")
+        if isinstance(index, int) and 0 <= index < len(candidates):
+            candidate = candidates[index]
+            row["duration_ms"] = candidate.get("duration_ms")
+            row["source_evidence"] = candidate.get("source_evidence") or ""
+    return matrix, candidates
+
+
+def _media_estimate(con, matrix: dict, candidates: list[dict] | None = None) -> dict:
+    import media_probe
+    import media_store
+    existing = {row[0] for row in con.execute("SELECT sha256 FROM media_objects")}
+    entries = []
+    unknown_derivatives = 0
+    for row in matrix.get("rows", []):
+        if row.get("status") != "matched" or not row.get("sha256"):
+            continue
+        kind = row.get("kind") or ""
+        source = row.get("source_path") or ""
+        container = ""
+        if source:
+            try:
+                container = media_probe.sniff_container(Path(source))
+            except OSError:
+                container = ""
+        needs_derivative = kind == "voice" and container in {"amr", "amr-wb"}
+        derivative_bytes = 0
+        if needs_derivative:
+            index = row.get("candidate_index")
+            candidate = candidates[index] if (candidates and isinstance(index, int)
+                                               and 0 <= index < len(candidates)) else {}
+            duration = candidate.get("duration_ms")
+            if isinstance(duration, int) and not isinstance(duration, bool) and duration > 0:
+                derivative_bytes = duration * 32 + 44
+            else:
+                unknown_derivatives += 1
+        entries.append({
+            "sha256": row["sha256"], "bytes": row.get("bytes") or 0,
+            "kind": kind, "page_copy": True, "needs_derivative": needs_derivative,
+            "derivative_bytes": derivative_bytes,
+        })
+    estimate = media_store.estimate_storage(entries, existing_shas=existing)
+    estimate["derivative_unknown_count"] = unknown_derivatives
+    return estimate
+
+
+def _media_summary(matrix: dict) -> dict:
+    summary = dict(matrix.get("summary") or {})
+    by_kind = {kind: {"requested": 0, "saved": 0, "missing": 0, "failed": 0,
+                      "review": 0, "playable": 0, "unsupported": 0} for kind in MEDIA_KINDS}
+    for row in matrix.get("rows", []):
+        kind = row.get("kind")
+        if kind not in by_kind:
+            continue
+        status = row.get("status")
+        entry = by_kind[kind]
+        if row.get("message_id") is not None:
+            entry["requested"] += 1
+        if status == "matched":
+            entry["saved"] += 1
+        elif status in {"missing", "missing_source"}:
+            entry["missing"] += 1
+        elif status == "digest_mismatch":
+            entry["failed"] += 1
+        elif status in {"conflict", "kind_mismatch", "missing_message",
+                        "message_ambiguous", "unverified_reference"}:
+            entry["review"] += 1
+    return {"matrix": summary, "by_kind": by_kind}
+
+
+def _media_summary_applied(con, lib_dir: Path, chat_id: int, matrix: dict) -> dict:
+    """应用后把库内播放副本状态合并进按类型汇总（原件状态与内播状态分开）。"""
+    summary = _media_summary(matrix)
+    try:
+        import media_archive
+        stats = media_archive.MediaArchive(lib_dir, con=con, commit=False).stats(chat_id)
+    except Exception:
+        return summary
+    by_kind = (stats or {}).get("by_kind") or {}
+    for kind in MEDIA_KINDS:
+        source = by_kind.get(kind) or {}
+        target = summary["by_kind"][kind]
+        for key in ("requested", "saved", "missing", "failed", "review", "playable", "unsupported"):
+            if isinstance(source.get(key), int):
+                target[key] = source[key]
+    return summary
+
+
+def _media_would_change(con, matrix: dict) -> bool:
+    for row in matrix.get("rows", []):
+        message_id = row.get("message_id")
+        kind = row.get("kind")
+        if message_id is None or kind not in MEDIA_KINDS:
+            continue
+        status = row.get("status")
+        desired = {"matched": "saved", "missing": "missing", "missing_source": "missing",
+                   "digest_mismatch": "failed", "conflict": "review"}.get(status)
+        if desired is None:
+            continue
+        existing = con.execute(
+            "SELECT archive_status,preferred_sha256 FROM message_media "
+            "WHERE message_id=? AND kind=? AND slot=?", (message_id, kind, row.get("slot", 0))).fetchone()
+        if existing is None:
+            return True
+        if existing["archive_status"] != desired:
+            return True
+        if desired == "saved" and existing["preferred_sha256"] != row.get("sha256"):
+            return True
+    return False
+
+
+def _preview_package_media(con, pkg, media_kinds: set[str]) -> dict:
+    matrix, candidates = _media_matrix_for_pkg(con, pkg, media_kinds)
+    return {
+        "matrix": matrix,
+        "summary": _media_summary(matrix),
+        "estimate": _media_estimate(con, matrix, candidates),
+        "would_change": _media_would_change(con, matrix),
+        "requested_kinds": sorted(media_kinds),
+    }
+
+
+def _apply_package_media(con, lib_dir: Path, pkg, media_kinds: set[str], now: str) -> dict:
+    if not pkg.media_candidates or not media_kinds:
+        return {"matrix": {"rows": [], "summary": {}, "objects": {}},
+                "summary": {"matrix": {}, "by_kind": {}},
+                "counts": {"saved": 0, "missing": 0, "failed": 0, "review": 0,
+                           "unresolved": 0, "objects_new": 0, "objects_dedup": 0,
+                           "derivatives_ready": 0, "derivatives_failed": 0,
+                           "kind_mismatch": 0},
+                "changed": False, "requested_kinds": sorted(media_kinds)}
+    import media_archive
+    matrix, candidates = _media_matrix_for_pkg(con, pkg, media_kinds)
+    changed = _media_would_change(con, matrix)
+    archive = media_archive.MediaArchive(lib_dir, con=con, commit=False)
+    counts = {"saved": 0, "missing": 0, "failed": 0, "review": 0,
+              "unresolved": 0, "objects_new": 0, "objects_dedup": 0,
+              "derivatives_ready": 0, "derivatives_failed": 0,
+              "kind_mismatch": 0}
+    for row in matrix.get("rows", []):
+        _check_cancel("media")
+        status = row.get("status")
+        message_id = row.get("message_id")
+        kind = row.get("kind")
+        slot = row.get("slot", 0)
+        original_name = row.get("original_name") or ""
+        if not original_name:
+            names = row.get("original_names")
+            if isinstance(names, list) and names:
+                original_name = str(names[0] or "")
+        if status == "matched" and message_id is not None:
+            index = row.get("candidate_index")
+            candidate = candidates[index] if (isinstance(index, int)
+                                               and 0 <= index < len(candidates)) else {}
+            try:
+                stored = archive.store_reference(
+                    message_id, kind, slot, original_name,
+                    source_path=Path(row["source_path"]),
+                    expected_sha256=row.get("sha256"), expected_bytes=row.get("bytes"),
+                    duration_ms=candidate.get("duration_ms"),
+                    source_evidence=candidate.get("source_evidence") or "media_manifest",
+                    now=now,
+                )
+            except Exception as exc:
+                archive.record_failure(message_id, kind, slot, original_name, "failed",
+                                       getattr(exc, "code", None) or "media_store_failed",
+                                       bytes=int(row.get("bytes") or 0), now=now)
+                counts["failed"] += 1
+            else:
+                counts["saved"] += 1
+                counts["objects_new"] += 0 if stored.get("deduplicated") else 1
+                counts["objects_dedup"] += 1 if stored.get("deduplicated") else 0
+                playback = stored.get("playback") or {}
+                if playback.get("playback_status") == "playable":
+                    counts["derivatives_ready"] += 1
+                elif playback.get("playback_status") == "failed":
+                    counts["derivatives_failed"] += 1
+        elif status in {"missing", "missing_source"} and message_id is not None:
+            archive.record_failure(message_id, kind, slot, original_name, "missing",
+                                   row.get("reason") or "source_missing",
+                                   bytes=int(row.get("bytes") or 0), now=now)
+            counts["missing"] += 1
+        elif status == "digest_mismatch" and message_id is not None:
+            archive.record_failure(message_id, kind, slot, original_name, "failed",
+                                   row.get("reason") or "digest_mismatch",
+                                   bytes=int(row.get("bytes") or 0), now=now)
+            counts["failed"] += 1
+        elif status == "conflict" and message_id is not None:
+            archive.record_failure(message_id, kind, slot, original_name, "review",
+                                   "multiple_candidates_different_content",
+                                   bytes=0, now=now)
+            counts["review"] += 1
+        elif status == "kind_mismatch":
+            counts["kind_mismatch"] += 1
+        else:
+            counts["unresolved"] += 1
+    return {
+        "matrix": matrix, "summary": _media_summary(matrix), "counts": counts,
+        "changed": changed, "requested_kinds": sorted(media_kinds),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +754,9 @@ class ImportInput:
         self.image_files: dict = {}
         self.warnings: list = []
         self.images_requested = False
+        self.media_candidates: list = []
+        self.media_warnings: list = []
+        self.media_declared = False
         self.chat_username = ""
         self.chat_name = ""
         self.chat_type = "group"
@@ -532,6 +971,24 @@ def load_import_input(path: Path) -> ImportInput:
             raise ArchiveError("import_validate", "invalid_image_format", "图片文件类型与扩展名不一致", "仅支持 JPEG、PNG、GIF、WEBP")
         pkg.image_files[relative] = {"path": target, "sha256": actual_sha, "bytes": len(data_bytes), "ext": ext}
 
+    # v5.0 可选媒体清单：只接受输入目录内受控相对路径；不读取清单之外的目录。
+    try:
+        import media_manifest
+        import media_store
+        loaded_media = media_manifest.load_media_candidates(pkg.json_path.parent, data)
+        media_candidates = loaded_media.get("candidates", [])
+        media_warnings = loaded_media.get("warnings", [])
+    except ImportError:
+        media_candidates, media_warnings = [], []
+    except Exception as exc:
+        code = getattr(exc, "code", "invalid_media_manifest")
+        raise ArchiveError("import_validate", code, str(exc)[:200],
+                           "核对 media[] 的 kind、slot、relative_path、bytes 与 sha256") from exc
+    pkg.media_candidates = media_candidates
+    pkg.media_warnings = media_warnings
+    pkg.media_declared = bool(media_candidates or isinstance(data.get("media"), list)
+                              or isinstance((data.get("metadata") or {}).get("media"), list))
+
     digest = hashlib.sha256()
     digest.update(b"json\0")
     digest.update(json_bytes)
@@ -545,6 +1002,24 @@ def load_import_input(path: Path) -> ImportInput:
         meta = pkg.image_files.get(relative)
         if meta is not None:
             digest.update(meta["path"].read_bytes())
+        else:
+            digest.update(b"<missing>")
+    for candidate in sorted(media_candidates, key=lambda item: (
+            str(item.get("kind")), int(item.get("slot") or 0),
+            str(item.get("relative_path") or ""), str(item.get("original_name") or ""))):
+        digest.update(b"media\0")
+        digest.update(str(candidate.get("kind") or "").encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(candidate.get("slot") or 0).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(str(candidate.get("relative_path") or "").encode("utf-8"))
+        digest.update(b"\0")
+        source = candidate.get("source_path")
+        if source and Path(source).is_file():
+            try:
+                digest.update(media_store.sha256_file(Path(source))[0].encode("ascii"))
+            except OSError:
+                digest.update(b"<unreadable>")
         else:
             digest.update(b"<missing>")
     pkg.digest = digest.hexdigest()
@@ -561,13 +1036,18 @@ def _input_summary(pkg: ImportInput) -> dict:
         "message_count": len(pkg.messages), "range_start": iso_ts(pkg.range_start),
         "range_end": iso_ts(pkg.range_end), "verification": pkg.verification,
         "images_requested": pkg.images_requested, "image_files_found": len(pkg.image_files),
+        "media_declared": pkg.media_declared, "media_candidates": len(pkg.media_candidates),
+        "media_warnings": pkg.media_warnings,
         "warnings": pkg.warnings, "json_file": str(pkg.json_path),
     }
 
 
-def _preview_import(con, lib_dir: Path, inputs: list[ImportInput], now: str) -> dict:
+def _preview_import(con, lib_dir: Path, inputs: list[ImportInput], now: str,
+                    media_kinds: set[str] | None = None) -> dict:
     preview_dir = Path(lib_dir) / "staging" / ("preview_" + uuid.uuid4().hex[:10])
     ensure_private_dir(preview_dir)
+    if media_kinds is None:
+        media_kinds = {candidate.get("kind") for pkg in inputs for candidate in pkg.media_candidates}
     existing_assets = {row[0]: row[1] for row in con.execute("SELECT sha256,bytes FROM assets")}
     revision = con.execute("SELECT revision FROM library WHERE id=1").fetchone()[0]
     groups: dict[str, list[ImportInput]] = {}
@@ -582,20 +1062,29 @@ def _preview_import(con, lib_dir: Path, inputs: list[ImportInput], now: str) -> 
             chat = con.execute("SELECT * FROM chats WHERE username=?", (username,)).fetchone()
             gaps_before = state.coverage_gaps(con, chat["id"]) if chat else []
             content_changed = False
+            metadata_changed = False
             new_chat = chat is None
+            plan = _plan_import_name(con, chat, group)
+            aliases_added: list[str] = []
             if chat is None:
-                chat_id = _new_chat(con, username, _import_display_name(con, None, group), first.chat_type, now)
+                chat_id = _new_chat(con, username, plan["name"], first.chat_type, now)
                 chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
+                aliases_added = _add_aliases(con, chat_id, plan["name"], plan["aliases"], now)
                 content_changed = True
             else:
                 chat_id = chat["id"]
-                name = _import_display_name(con, chat_id, group)
-                if name and _rename_chat(con, chat, name, now):
+                if plan["action"] == "renamed" and _rename_chat(con, chat, plan["name"], now):
                     content_changed = True
                     chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
+                aliases_added = _add_aliases(con, chat_id, plan["name"], plan["aliases"], now)
+                metadata_changed = bool(aliases_added)
             max_message_id = con.execute("SELECT COALESCE(MAX(id),0) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0]
             counts = _empty_counts()
             images = _empty_images()
+            media_preview = {"matrix": {"rows": [], "summary": {}, "objects": {}},
+                             "summary": {"matrix": {}, "by_kind": {}},
+                             "estimate": {}, "would_change": False,
+                             "requested_kinds": sorted(media_kinds)}
             sources_reused = 0
             for pkg in group:
                 source = con.execute(
@@ -605,24 +1094,38 @@ def _preview_import(con, lib_dir: Path, inputs: list[ImportInput], now: str) -> 
                     sources_reused += 1
                     _add_coverage(con, chat_id, "import", pkg.range_start, pkg.range_end, source["id"], None, now)
                     continue
+                source_meta = _import_source_meta(pkg, pkg.chat_name == plan["name"])
                 if source is None:
                     source_id = con.execute(
                         "INSERT INTO sources (chat_id,kind,digest,verification,origin,meta,status,created_at) "
                         "VALUES (?, 'import', ?, ?, ?, ?, 'pending', ?)",
                         (chat_id, pkg.digest, pkg.verification, pkg.json_path.name,
-                         json.dumps({"range_start": pkg.range_start, "range_end": pkg.range_end,
-                                     "message_count": len(pkg.messages)}, ensure_ascii=False), now),
+                         source_meta, now),
                     ).lastrowid
                 else:
                     source_id = source["id"]
                     con.execute("DELETE FROM observations WHERE source_id=?", (source_id,))
-                    con.execute("UPDATE sources SET status='pending',processed_at='' WHERE id=?", (source_id,))
+                    con.execute("UPDATE sources SET status='pending',processed_at='',meta=? WHERE id=?",
+                                (source_meta, source_id))
                 result = ingest.ingest_messages(con, chat_id, pkg.messages, source_id=source_id, now=now)
                 image_counts = ingest.apply_import_images(
                     con, preview_dir, chat_id, pkg.messages, result["results"], pkg.image_files,
                     pkg.images_requested, origin="import", now=now, durable=False)
                 _add_counts(counts, result["counts"])
                 _add_counts(images, image_counts)
+                package_media = _preview_package_media(con, pkg, media_kinds)
+                if package_media["would_change"]:
+                    media_preview["would_change"] = True
+                media_preview["matrix"]["rows"].extend(package_media["matrix"].get("rows", []))
+                for key, value in package_media["matrix"].get("summary", {}).items():
+                    if isinstance(value, int):
+                        media_preview["matrix"]["summary"][key] = (
+                            media_preview["matrix"]["summary"].get(key, 0) + value)
+                media_preview["summary"] = _media_summary(media_preview["matrix"])
+                for key, value in (package_media.get("estimate") or {}).items():
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        media_preview["estimate"][key] = media_preview["estimate"].get(key, 0) + value
+                media_preview["requested_kinds"] = sorted(media_kinds)
                 con.execute("UPDATE sources SET status='complete',result=?,processed_at=? WHERE id=?",
                             (json.dumps({**result["counts"], **image_counts}, ensure_ascii=False), now, source_id))
                 _add_coverage(con, chat_id, "import", pkg.range_start, pkg.range_end, source_id, None, now)
@@ -630,6 +1133,8 @@ def _preview_import(con, lib_dir: Path, inputs: list[ImportInput], now: str) -> 
             if [list(gap) for gap in gaps_after] != [list(gap) for gap in gaps_before]:
                 content_changed = True
             if counts["new"] or counts["enriched"] or counts["conflict"] or images["images_added"] or images["images_upgraded"] or images["images_conflict"]:
+                content_changed = True
+            if media_preview["would_change"]:
                 content_changed = True
             con.execute("UPDATE chats SET known_gaps=?,last_checked_at=?,updated_at=? WHERE id=?",
                         (state.gaps_to_json(gaps_after), now, now, chat_id))
@@ -649,7 +1154,15 @@ def _preview_import(con, lib_dir: Path, inputs: list[ImportInput], now: str) -> 
                 "sources_reused": sources_reused,
                 "gaps_before": state.gaps_to_iso(gaps_before), "gaps_after": state.gaps_to_iso(gaps_after),
                 "content_changed": content_changed, "page_would_update": page_would_update,
-                "estimated_new_bytes": int(new_payload_bytes) + int(new_asset_bytes),
+                "metadata_changed": metadata_changed,
+                "name_status": plan["action"], "name_review": plan["review"],
+                "aliases_added": aliases_added,
+                "estimated_new_bytes": (int(new_payload_bytes) + int(new_asset_bytes)
+                                         + int((media_preview.get("estimate") or {}).get(
+                                             "estimated_total_new_bytes", 0))),
+                "media": media_preview,
+                "estimated_media_bytes": int((media_preview.get("estimate") or {}).get(
+                    "estimated_total_new_bytes", 0)),
                 "message_count_after": con.execute("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0],
             })
         con.rollback()
@@ -658,19 +1171,26 @@ def _preview_import(con, lib_dir: Path, inputs: list[ImportInput], now: str) -> 
         raise
     finally:
         shutil.rmtree(preview_dir, ignore_errors=True)
+    warnings = [warning for pkg in inputs for warning in (pkg.warnings + pkg.media_warnings)]
+    for chat in chats:
+        if chat.get("name_review"):
+            warnings.append({"code": "name_review", "chat_username": chat["username"],
+                             "reason": chat["name_review"]["reason"]})
     return {
         "status": "preview", "library_revision": revision, "input_digest": _combined_digest(inputs),
         "inputs": [_input_summary(pkg) for pkg in inputs], "chats": chats,
-        "warnings": [warning for pkg in inputs for warning in pkg.warnings],
+        "warnings": warnings,
     }
 
 
-def _store_preview(lib_dir: Path, preview: dict) -> str:
+def _store_preview(lib_dir: Path, preview: dict, extra: dict | None = None) -> str:
     preview_id = "preview_" + uuid.uuid4().hex[:16]
     folder = Path(lib_dir) / "staging" / "previews"
     ensure_private_dir(folder)
     record = {"preview_id": preview_id, "library_revision": preview["library_revision"],
               "input_digest": preview["input_digest"], "created_at": now_iso()}
+    if extra:
+        record.update(extra)
     (folder / (preview_id + ".json")).write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
     preview["preview_id"] = preview_id
     return preview_id
@@ -686,31 +1206,47 @@ def _load_preview(lib_dir: Path, preview_id: str) -> dict | None:
         return None
 
 
-def _apply_import_chat(con, lib_dir: Path, group: list[ImportInput], now: str, recovery_id: str) -> dict:
+def _apply_import_chat(con, lib_dir: Path, group: list[ImportInput], now: str, recovery_id: str,
+                       media_kinds: set[str] | None = None) -> dict:
     first = group[0]
+    _check_cancel("import")
+    if media_kinds is None:
+        media_kinds = {candidate.get("kind") for pkg in group for candidate in pkg.media_candidates}
     _validate_import_groups(con, {first.chat_username: group})
     _begin(con)
     try:
         chat = con.execute("SELECT * FROM chats WHERE username=?", (first.chat_username,)).fetchone()
         gaps_before = state.coverage_gaps(con, chat["id"]) if chat else []
         content_changed = False
+        metadata_changed = False
         new_chat = chat is None
+        plan = _plan_import_name(con, chat, group)
+        aliases_added: list[str] = []
         if chat is None:
-            chat_id = _new_chat(con, first.chat_username, _import_display_name(con, None, group), first.chat_type, now)
+            chat_id = _new_chat(con, first.chat_username, plan["name"], first.chat_type, now)
             chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
+            aliases_added = _add_aliases(con, chat_id, plan["name"], plan["aliases"], now)
             content_changed = True
         else:
             chat_id = chat["id"]
-            name = _import_display_name(con, chat_id, group)
-            if name and _rename_chat(con, chat, name, now):
+            if plan["action"] == "renamed" and _rename_chat(con, chat, plan["name"], now):
                 content_changed = True
                 chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
+            aliases_added = _add_aliases(con, chat_id, plan["name"], plan["aliases"], now)
+            metadata_changed = bool(aliases_added)
         counts = _empty_counts()
         images = _empty_images()
+        media_counts = {"saved": 0, "missing": 0, "failed": 0, "review": 0,
+                        "unresolved": 0, "objects_new": 0, "objects_dedup": 0,
+                        "derivatives_ready": 0, "derivatives_failed": 0,
+                        "kind_mismatch": 0}
+        media_changed = False
+        media_matrix_rows: list[dict] = []
         sources_reused = 0
         processed_sources = 0
         coverage_added = False
         for pkg in group:
+            _check_cancel("import")
             source = con.execute(
                 "SELECT * FROM sources WHERE chat_id=? AND kind='import' AND digest=?", (chat_id, pkg.digest),
             ).fetchone()
@@ -719,31 +1255,43 @@ def _apply_import_chat(con, lib_dir: Path, group: list[ImportInput], now: str, r
                 coverage_added = _add_coverage(con, chat_id, "import", pkg.range_start, pkg.range_end, source["id"], None, now) or coverage_added
                 continue
             processed_sources += 1
+            source_meta = _import_source_meta(pkg, pkg.chat_name == plan["name"])
             if source is None:
                 source_id = con.execute(
                     "INSERT INTO sources (chat_id,kind,digest,verification,origin,meta,status,created_at) "
                     "VALUES (?, 'import', ?, ?, ?, ?, 'pending', ?)",
                     (chat_id, pkg.digest, pkg.verification, pkg.json_path.name,
-                     json.dumps({"range_start": pkg.range_start, "range_end": pkg.range_end,
-                                 "message_count": len(pkg.messages)}, ensure_ascii=False), now),
+                     source_meta, now),
                 ).lastrowid
             else:
                 source_id = source["id"]
                 con.execute("DELETE FROM observations WHERE source_id=?", (source_id,))
-                con.execute("UPDATE sources SET status='pending',processed_at='' WHERE id=?", (source_id,))
+                con.execute("UPDATE sources SET status='pending',processed_at='',meta=? WHERE id=?",
+                            (source_meta, source_id))
             result = ingest.ingest_messages(con, chat_id, pkg.messages, source_id=source_id, now=now)
             image_counts = ingest.apply_import_images(
                 con, lib_dir, chat_id, pkg.messages, result["results"], pkg.image_files,
                 pkg.images_requested, origin="import", now=now)
             _add_counts(counts, result["counts"])
             _add_counts(images, image_counts)
+            package_media = _apply_package_media(con, lib_dir, pkg, media_kinds, now)
+            if package_media["changed"]:
+                media_changed = True
+            for key, value in package_media["counts"].items():
+                if isinstance(value, int):
+                    media_counts[key] = media_counts.get(key, 0) + value
+            media_matrix_rows.extend(package_media["matrix"].get("rows", []))
             con.execute("UPDATE sources SET status='complete',result=?,processed_at=? WHERE id=?",
                         (json.dumps({**result["counts"], **image_counts}, ensure_ascii=False), now, source_id))
             coverage_added = _add_coverage(con, chat_id, "import", pkg.range_start, pkg.range_end, source_id, None, now) or coverage_added
+            _progress(0.25 + 0.45 * min(1.0, processed_sources / max(1, len(group))),
+                      {"stage": "import", "chat": first.chat_name, "processed": processed_sources})
         gaps_after = state.coverage_gaps(con, chat_id)
         if [list(gap) for gap in gaps_after] != [list(gap) for gap in gaps_before]:
             content_changed = True
         if counts["new"] or counts["enriched"] or counts["conflict"] or images["images_added"] or images["images_upgraded"] or images["images_conflict"]:
+            content_changed = True
+        if media_changed:
             content_changed = True
         con.execute("UPDATE chats SET known_gaps=?,last_checked_at=?,updated_at=? WHERE id=?",
                     (state.gaps_to_json(gaps_after), now, now, chat_id))
@@ -751,25 +1299,39 @@ def _apply_import_chat(con, lib_dir: Path, group: list[ImportInput], now: str, r
             _bump_content(con, chat_id, now)
         _bump_revision(con, now)
         run_id = _insert_run(con, "import", chat_id, first.range_start, first.range_end, now, recovery_id,
-                             {**counts, **images}, status="committed")
+                             {**counts, **images, **{f"media_{key}": value
+                                                     for key, value in media_counts.items()}},
+                             status="committed")
         con.commit()
+        _progress(0.78, {"stage": "import_committed", "chat": first.chat_name})
     except Exception:
         con.rollback()
         raise
-    page = web.publish_page(con, lib_dir, chat_id)
+    if _cancel_requested():
+        # 提交后取消：数据已安全落盘，只跳过可重建的网页派生。
+        page = {"page_status": "pending", "error": "cancelled"}
+    else:
+        page = web.publish_page(con, lib_dir, chat_id)
     con.execute("UPDATE runs SET page_status=?,finished_at=? WHERE run_id=?", (page["page_status"], now_iso(), run_id))
     con.commit()
+    _progress(0.92, {"stage": "page", "chat": first.chat_name, "status": page["page_status"]})
     chat = con.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
     stats = state.chat_stats(con, chat_id)
     result = {
         "status": "complete" if page["page_status"] == "published" else "partial",
         "operation": "import", "library_id": schema.library_info(con)["library_id"],
         "chat_id": chat["chat_id"], "chat": chat["name"], "chat_username": chat["username"],
-        "write_status": "committed" if content_changed else "unchanged",
+        "write_status": "committed" if (content_changed or metadata_changed) else "unchanged",
         "content_status": _content_status(stats),
         "page_status": page["page_status"], "counts": counts, "images": images,
+        "media": {"counts": media_counts, "changed": media_changed,
+                  "requested_kinds": sorted(media_kinds),
+                  "summary": _media_summary_applied(con, lib_dir, chat_id,
+                                                    {"rows": media_matrix_rows, "summary": {}})},
         "sources_reused": sources_reused, "new_chat": new_chat,
-        "data_changed": bool(processed_sources or coverage_added or content_changed),
+        "data_changed": bool(processed_sources or coverage_added or content_changed or metadata_changed),
+        "name_status": plan["action"], "name_review": plan["review"],
+        "aliases_added": aliases_added,
         "message_count": stats["message_count"], "pending_conflicts": stats["pending_conflicts"],
         "gaps": state.gaps_to_iso(stats["known_gaps"]),
         "page_file": page.get("page_file"), "reused_page": page.get("reused", False),
@@ -784,6 +1346,7 @@ def _apply_import_chat(con, lib_dir: Path, group: list[ImportInput], now: str, r
 def cmd_import(args) -> dict:
     if args.preview == args.apply:
         raise ArchiveError("arg_validate", "invalid_arguments", "请选择 --preview 或 --apply 之一", "先预览，确认后再应用")
+    _check_cancel("import")
     lib_dir, info, con = _context(args)
     try:
         _require_current_format(con)
@@ -794,6 +1357,13 @@ def cmd_import(args) -> dict:
             except ArchiveError as exc:
                 exc.reason = f"第 {index + 1} 份输入：{exc.reason}"
                 raise
+        if getattr(args, "no_media", False):
+            media_kinds: set[str] = set()
+        elif getattr(args, "include_media", None) is not None:
+            media_kinds = _parse_media_kinds(args.include_media)
+        else:
+            media_kinds = {candidate.get("kind") for pkg in inputs
+                           for candidate in pkg.media_candidates}
         now = now_iso()
         groups: dict[str, list[ImportInput]] = {}
         for pkg in inputs:
@@ -802,18 +1372,22 @@ def cmd_import(args) -> dict:
             _validate_import_groups(con, groups)
             _recover_incomplete(con, lib_dir, now)
             if args.preview:
-                preview = _preview_import(con, lib_dir, inputs, now)
-                _store_preview(lib_dir, preview)
+                _check_cancel("import_preview")
+                _progress(0.05, {"stage": "preview"})
+                preview = _preview_import(con, lib_dir, inputs, now, media_kinds)
+                _store_preview(lib_dir, preview, {"media_kinds": sorted(media_kinds)})
                 preview["library_id"] = info["library_id"]
+                _progress(1.0, {"stage": "preview_done"})
                 return preview
             revision = con.execute("SELECT revision FROM library WHERE id=1").fetchone()[0]
             digest = _combined_digest(inputs)
             if args.preview_id:
                 record = _load_preview(lib_dir, args.preview_id)
                 if (record is None or record.get("library_revision") != revision
-                        or record.get("input_digest") != digest):
-                    preview = _preview_import(con, lib_dir, inputs, now)
-                    _store_preview(lib_dir, preview)
+                        or record.get("input_digest") != digest
+                        or record.get("media_kinds") != sorted(media_kinds)):
+                    preview = _preview_import(con, lib_dir, inputs, now, media_kinds)
+                    _store_preview(lib_dir, preview, {"media_kinds": sorted(media_kinds)})
                     preview.update(status="needs_preview", library_id=info["library_id"],
                                    message="输入或资料库已变化，请重新确认预览")
                     return preview
@@ -822,8 +1396,14 @@ def cmd_import(args) -> dict:
             results = []
             any_changed = False
             for group in groups.values():
+                if _cancel_requested():
+                    results.append({"status": "cancelled", "operation": "import",
+                                    "chat": group[0].chat_name,
+                                    "error_code": "cancelled",
+                                    "reason": "提交前已取消，未写入该会话"})
+                    break
                 try:
-                    result = _apply_import_chat(con, lib_dir, group, now, recovery_id)
+                    result = _apply_import_chat(con, lib_dir, group, now, recovery_id, media_kinds)
                     if result.get("data_changed"):
                         any_changed = True
                     results.append(result)
@@ -838,13 +1418,21 @@ def cmd_import(args) -> dict:
                     item["recovery_id"] = final_recovery_id
             overall = "complete"
             if any(item["status"] != "complete" for item in results):
-                overall = "partial" if any(item["status"] in {"complete", "partial"} for item in results) else "failed"
+                overall = "partial" if any(item["status"] in {"complete", "partial"} for item in results) else (
+                    "cancelled" if any(item["status"] == "cancelled" for item in results) else "failed")
             output = {"status": overall, "operation": "import", "library_id": info["library_id"],
                       "chats": results, "recovery_id": final_recovery_id,
                       "counts": _sum_results(results, "counts"), "images": _sum_results(results, "images")}
+            media_total: dict[str, int] = {}
+            for item in results:
+                for key, value in (item.get("media") or {}).get("counts", {}).items():
+                    if isinstance(value, int):
+                        media_total[key] = media_total.get(key, 0) + value
+            output["media"] = {"counts": media_total}
             if any(item.get("page_status") == "pending" for item in results):
                 output["message"] = "资料库已更新，网页待刷新"
             output["feedback"] = _feedback(output)
+            _progress(1.0, {"stage": "import_done", "status": overall})
             return output
     finally:
         con.close()
@@ -925,7 +1513,8 @@ def _read_live(account, contacts, live_chat: dict, since: int, until: int, inclu
 def _ingest_live(con, lib_dir: Path, chat_id: int, account, contacts, live_chat: dict, messages: list[dict],
                  *, since: int, until: int, images_enabled: bool, operation: str, now: str,
                  coverage_kind: str, advance_continuous: bool, run_id: str, source_digest: str) -> tuple[dict, dict]:
-    meta = {"range_start": since, "range_end": until, "operation": operation}
+    meta = {"range_start": since, "range_end": until, "operation": operation,
+            "chat_name": live_chat["name"], "name_accepted": True}
     source_id = con.execute(
         "INSERT INTO sources (chat_id,kind,digest,verification,origin,meta,status,created_at) "
         "VALUES (?, 'live', ?, 'live', ?, ?, 'pending', ?)",
@@ -1362,7 +1951,271 @@ def cmd_retry_images(args) -> dict:
         con.close()
 
 
+def _retry_media_plan(con, inputs: list[ImportInput], media_kinds: set[str],
+                      target_chat=None, rebuild_derivatives: bool = False) -> dict:
+    """只规划缺失/失败/待核对引用的补录；绝不插入消息或改变名称。"""
+    chats: dict[int, dict] = {}
+    for pkg in inputs:
+        chat = con.execute("SELECT * FROM chats WHERE username=?", (pkg.chat_username,)).fetchone()
+        if chat is None:
+            continue
+        if target_chat is not None and int(chat["id"]) != int(target_chat["id"]):
+            continue
+        matrix, candidates = _media_matrix_for_pkg(con, pkg, media_kinds)
+        entry = chats.setdefault(int(chat["id"]), {
+            "chat_id": chat["chat_id"], "chat_db_id": int(chat["id"]),
+            "chat": chat["name"], "username": chat["username"],
+            "rows": [], "counts": {"recoverable": 0, "still_missing": 0, "still_failed": 0,
+                                   "still_review": 0, "derivative_rebuild": 0, "unchanged": 0},
+        })
+        for row in matrix.get("rows", []):
+            message_id = row.get("message_id")
+            kind = row.get("kind")
+            slot = row.get("slot", 0)
+            if message_id is None or kind not in MEDIA_KINDS:
+                continue
+            existing = con.execute(
+                "SELECT mm.*,mo.container FROM message_media mm "
+                "LEFT JOIN media_objects mo ON mo.sha256=mm.preferred_sha256 "
+                "WHERE mm.message_id=? AND mm.kind=? AND mm.slot=?",
+                (message_id, kind, slot)).fetchone()
+            if existing is None:
+                continue
+            status = row.get("status")
+            action = None
+            if status == "matched":
+                if existing["archive_status"] in {"missing", "failed", "review"}:
+                    action = "recover"
+                elif (rebuild_derivatives and existing["archive_status"] == "saved"
+                      and kind == "voice" and (existing["container"] or "") in {"amr", "amr-wb"}):
+                    ready = con.execute(
+                        "SELECT 1 FROM media_derivatives WHERE source_sha256=? "
+                        "AND status='ready' AND spec LIKE 'audio/wav%' LIMIT 1",
+                        (existing["preferred_sha256"],)).fetchone()
+                    if ready is None:
+                        action = "rebuild-derivative"
+                else:
+                    action = "unchanged"
+            elif status in {"missing", "missing_source"}:
+                desired_reason = row.get("reason") or "source_missing"
+                action = ("unchanged" if existing["archive_status"] == "missing"
+                          and (existing["reason"] or "") == desired_reason else "still-missing")
+            elif status == "digest_mismatch":
+                desired_reason = row.get("reason") or "digest_mismatch"
+                action = ("unchanged" if existing["archive_status"] == "failed"
+                          and (existing["reason"] or "") == desired_reason else "still-failed")
+            elif status == "conflict":
+                action = ("unchanged" if existing["archive_status"] == "review"
+                          else "still-review")
+            else:
+                action = "unchanged"
+            if action == "unchanged":
+                entry["counts"]["unchanged"] += 1
+                continue
+            index = row.get("candidate_index")
+            candidate = candidates[index] if (isinstance(index, int)
+                                               and 0 <= index < len(candidates)) else {}
+            item = {
+                "message_media_id": int(existing["id"]), "message_id": int(message_id),
+                "kind": kind, "slot": int(slot), "original_name": row.get("original_name") or "",
+                "current_status": existing["archive_status"], "current_reason": existing["reason"] or "",
+                "current_sha256": existing["preferred_sha256"] or "",
+                "container": existing["container"] or "",
+                "action": action, "new_status": "saved" if action in {"recover", "rebuild-derivative"}
+                else ("missing" if action == "still-missing" else
+                      ("failed" if action == "still-failed" else "review")),
+                "reason": row.get("reason") or "",
+                "sha256": row.get("sha256") or "", "bytes": int(row.get("bytes") or 0),
+                "source_path": row.get("source_path") or "",
+                "duration_ms": candidate.get("duration_ms"),
+                "source_evidence": candidate.get("source_evidence") or "retry_media_manifest",
+            }
+            entry["rows"].append(item)
+            if action == "recover":
+                entry["counts"]["recoverable"] += 1
+            elif action == "rebuild-derivative":
+                entry["counts"]["derivative_rebuild"] += 1
+            elif action == "still-missing":
+                entry["counts"]["still_missing"] += 1
+            elif action == "still-failed":
+                entry["counts"]["still_failed"] += 1
+            elif action == "still-review":
+                entry["counts"]["still_review"] += 1
+    return {"chats": list(chats.values())}
+
+
+def _retry_media_apply(con, lib_dir: Path, inputs: list[ImportInput], media_kinds: set[str],
+                       target_chat, rebuild_derivatives: bool, now: str) -> dict:
+    import media_archive
+    plan = _retry_media_plan(con, inputs, media_kinds, target_chat, rebuild_derivatives)
+    archive = media_archive.MediaArchive(lib_dir, con=con, commit=False)
+    results = []
+    for entry in plan["chats"]:
+        counts = {"recovered": 0, "still_missing": 0, "still_failed": 0, "still_review": 0,
+                  "derivative_rebuilt": 0, "failed": 0, "unchanged": 0}
+        changed = False
+        for item in entry["rows"]:
+            action = item["action"]
+            if action == "recover":
+                try:
+                    archive.store_reference(
+                        item["message_id"], item["kind"], item["slot"], item["original_name"],
+                        source_path=Path(item["source_path"]), expected_sha256=item["sha256"],
+                        expected_bytes=item["bytes"], duration_ms=item.get("duration_ms"),
+                        source_evidence=item.get("source_evidence") or "retry_media_manifest",
+                        now=now)
+                except Exception:
+                    archive.record_failure(item["message_id"], item["kind"], item["slot"],
+                                           item["original_name"], "failed", "retry_store_failed",
+                                           bytes=item["bytes"], now=now)
+                    counts["failed"] += 1
+                    changed = True
+                else:
+                    counts["recovered"] += 1
+                    changed = True
+            elif action == "rebuild-derivative":
+                try:
+                    result = archive.generate_derivative(
+                        item["current_sha256"], item["kind"],
+                        item.get("container") or "amr", now=now)
+                except Exception:
+                    counts["failed"] += 1
+                else:
+                    if result.get("status") == "ready":
+                        counts["derivative_rebuilt"] += 1
+                        changed = True
+                    else:
+                        counts["failed"] += 1
+            elif action == "still-missing":
+                archive.record_failure(item["message_id"], item["kind"], item["slot"],
+                                       item["original_name"], "missing",
+                                       item["reason"] or "source_missing",
+                                       bytes=item["bytes"], now=now)
+                counts["still_missing"] += 1
+                changed = True
+            elif action == "still-failed":
+                archive.record_failure(item["message_id"], item["kind"], item["slot"],
+                                       item["original_name"], "failed",
+                                       item["reason"] or "digest_mismatch",
+                                       bytes=item["bytes"], now=now)
+                counts["still_failed"] += 1
+                changed = True
+            elif action == "still-review":
+                archive.record_failure(item["message_id"], item["kind"], item["slot"],
+                                       item["original_name"], "review",
+                                       "multiple_candidates_different_content",
+                                       bytes=0, now=now)
+                counts["still_review"] += 1
+                changed = True
+        results.append({"chat_id": entry["chat_id"], "chat_db_id": entry["chat_db_id"],
+                        "chat": entry["chat"],
+                        "username": entry["username"], "counts": counts, "changed": changed})
+    return {"chats": results, "changed": any(item["changed"] for item in results)}
+
+
+def cmd_retry_media(args) -> dict:
+    if bool(args.preview) == bool(args.apply):
+        raise ArchiveError("arg_validate", "invalid_arguments", "请选择 --preview 或 --apply 之一",
+                           "先预览可补录项，确认后再应用")
+    _check_cancel("retry_media")
+    lib_dir, info, con = _context(args)
+    try:
+        _require_current_format(con)
+        inputs = []
+        for index, raw in enumerate(args.input):
+            try:
+                inputs.append(load_import_input(Path(raw)))
+            except ArchiveError as exc:
+                exc.reason = f"第 {index + 1} 份输入：{exc.reason}"
+                raise
+        media_kinds = _parse_media_kinds(getattr(args, "kinds", None) or "voice,video,file")
+        target_chat = state.resolve_chat(con, args.chat) if getattr(args, "chat", None) else None
+        rebuild = bool(getattr(args, "rebuild_derivatives", False))
+        now = now_iso()
+        with schema.LibraryLock(lib_dir):
+            _validate_import_groups(con, {pkg.chat_username: [pkg] for pkg in inputs})
+            _recover_incomplete(con, lib_dir, now)
+            revision = con.execute("SELECT revision FROM library WHERE id=1").fetchone()[0]
+            digest = _combined_digest(inputs)
+            if args.preview:
+                plan = _retry_media_plan(con, inputs, media_kinds, target_chat, rebuild)
+                preview = {"status": "preview", "operation": "retry-media",
+                           "library_id": info["library_id"], "library_revision": revision,
+                           "input_digest": digest, "media_kinds": sorted(media_kinds),
+                           "chat": target_chat["chat_id"] if target_chat else "",
+                           "rebuild_derivatives": rebuild,
+                           "chats": plan["chats"],
+                           "counts": {key: sum(entry["counts"].get(key, 0) for entry in plan["chats"])
+                                      for key in ("recoverable", "still_missing", "still_failed",
+                                                  "still_review", "derivative_rebuild", "unchanged")}}
+                _store_preview(lib_dir, preview, {"operation": "retry-media",
+                                                  "media_kinds": sorted(media_kinds),
+                                                  "chat": preview["chat"],
+                                                  "rebuild_derivatives": rebuild})
+                return preview
+            if args.preview_id:
+                record = _load_preview(lib_dir, args.preview_id)
+                if (record is None or record.get("operation") != "retry-media"
+                        or record.get("library_revision") != revision
+                        or record.get("input_digest") != digest
+                        or record.get("media_kinds") != sorted(media_kinds)
+                        or record.get("chat") != (target_chat["chat_id"] if target_chat else "")
+                        or bool(record.get("rebuild_derivatives")) != rebuild):
+                    plan = _retry_media_plan(con, inputs, media_kinds, target_chat, rebuild)
+                    preview = {"status": "needs_preview", "operation": "retry-media",
+                               "library_id": info["library_id"], "library_revision": revision,
+                               "input_digest": digest, "media_kinds": sorted(media_kinds),
+                               "chat": target_chat["chat_id"] if target_chat else "",
+                               "rebuild_derivatives": rebuild, "chats": plan["chats"],
+                               "message": "输入或资料库已变化，请重新确认预览"}
+                    _store_preview(lib_dir, preview, {"operation": "retry-media",
+                                                      "media_kinds": sorted(media_kinds),
+                                                      "chat": preview["chat"],
+                                                      "rebuild_derivatives": rebuild})
+                    return preview
+            _check_space(lib_dir, sum(int(row.get("bytes") or 0) for pkg in inputs
+                                      for row in pkg.media_candidates) + 1_048_576)
+            recovery_id, recovery_created = _recovery_guard(con, lib_dir, "retry-media")
+            result = _retry_media_apply(con, lib_dir, inputs, media_kinds, target_chat, rebuild, now)
+            any_changed = bool(result["changed"])
+            if any_changed:
+                _bump_revision(con, now)
+            final_recovery_id = _finish_recovery(con, lib_dir, recovery_id, recovery_created, any_changed)
+            # 媒体写入使用调用方事务；先提交，避免后续页面循环异常时回滚已报告的补录。
+            con.commit()
+            pages = []
+            for entry in result["chats"]:
+                chat = con.execute("SELECT * FROM chats WHERE id=?",
+                                   (entry.get("chat_db_id", entry["chat_id"]),)).fetchone()
+                if chat is None:
+                    continue
+                if any_changed:
+                    _bump_content(con, chat["id"], now)
+                run_id = _insert_run(con, "retry-media", chat["id"], None, None, now,
+                                     final_recovery_id, entry["counts"], status="committed")
+                con.commit()
+                page = web.publish_page(con, lib_dir, chat["id"])
+                con.execute("UPDATE runs SET page_status=?,finished_at=? WHERE run_id=?",
+                            (page["page_status"], now_iso(), run_id))
+                con.commit()
+                pages.append({"chat_id": chat["chat_id"], "chat": chat["name"],
+                              "page_status": page["page_status"], "page_file": page.get("page_file"),
+                              "counts": entry["counts"]})
+            total = {key: sum(entry["counts"].get(key, 0) for entry in result["chats"])
+                     for key in ("recovered", "still_missing", "still_failed", "still_review",
+                                 "derivative_rebuilt", "failed", "unchanged")}
+            return {"status": "complete" if all(p["page_status"] == "published" for p in pages) else "partial",
+                    "operation": "retry-media", "library_id": info["library_id"],
+                    "write_status": "committed" if any_changed else "unchanged",
+                    "counts": total, "chats": result["chats"], "pages": pages,
+                    "recovery_id": final_recovery_id,
+                    "message": "只补媒体，不新增消息、不改会话名称"}
+    finally:
+        con.close()
+
+
 def cmd_rebuild_page(args) -> dict:
+    _check_cancel("rebuild_page")
     lib_dir, info, con = _context(args)
     try:
         _require_current_format(con)
@@ -1539,10 +2392,17 @@ def cmd_resolve(args) -> dict:
 # ---------------------------------------------------------------------------
 
 def cmd_migrate(args) -> dict:
+    _check_cancel("migrate")
     lib_dir, info, con = _context(args)
     try:
         current = int(info["format_version"])
-        pending = ["categories", "chat_categories", "tags", "chat_tags", "library.format_version=2"]
+        pending = []
+        if current == 1:
+            pending.extend(["categories", "chat_categories", "tags", "chat_tags"])
+        if current in {1, 2}:
+            pending.extend(["media_objects", "message_media", "media_versions",
+                            "media_derivatives", "media_preferences", "page_media"])
+        pending.append("library.format_version=3")
         if current == schema.FORMAT_VERSION:
             return {"status": "ok", "operation": "migrate", "library_id": info["library_id"],
                     "dry_run": bool(args.dry_run), "needs_migration": False,
@@ -1556,7 +2416,8 @@ def cmd_migrate(args) -> dict:
                     "dry_run": True, "needs_migration": True, "current_format": current,
                     "target_format": schema.FORMAT_VERSION, "write_status": "unchanged",
                     "pending_changes": pending, "recovery_required": bool(schema.has_data(con)),
-                    "message": "将先建立恢复点，再新增分类/标签表并升级格式版本"}
+                    "backup_recommended": True,
+                    "message": "将先建立恢复点，再新增所需表并升级到格式 3；不会改写已有消息与图片"}
         now = now_iso()
         with schema.LibraryLock(lib_dir):
             _recover_incomplete(con, lib_dir, now)
@@ -1587,11 +2448,15 @@ def cmd_migrate(args) -> dict:
             if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise ArchiveError("migration", "migration_verify_failed", "迁移后完整性检查未通过",
                                    "请从恢复点恢复或重新迁移")
+            foreign = list(con.execute("PRAGMA foreign_key_check"))
+            if foreign:
+                raise ArchiveError("migration", "migration_verify_failed", "迁移后外键检查未通过",
+                                   "请从恢复点恢复或重新迁移")
             return {"status": "ok", "operation": "migrate", "library_id": info["library_id"],
                     "dry_run": False, "needs_migration": True, "current_format": current,
                     "target_format": schema.FORMAT_VERSION, "write_status": "committed",
                     "pending_changes": pending, "recovery_id": recovery_id, "run_id": run_id,
-                    "message": "资料库已升级到格式版本 2；旧版 v4.0 程序将无法打开此库"}
+                    "message": "资料库已升级到格式版本 3；旧版 v4.x 程序将无法打开此库，回退请用迁移前恢复点恢复到新目录"}
     finally:
         con.close()
 
@@ -1790,6 +2655,15 @@ def _verify_library(con, lib_dir: Path, chats: list) -> tuple[list[str], list[st
                         if path.stat().st_size != item["bytes"] or web._file_sha(path) != item["sha256"]:
                             warnings.append(f"page_image_mismatch:{chat['chat_id']}")
                             break
+                    for item in web._page_media_rows(con, chat["id"]):
+                        path = directory / item["relative_path"]
+                        if not safe_path(directory, path) or not path.is_file():
+                            warnings.append(f"page_media_missing:{chat['chat_id']}")
+                            break
+                        if (path.stat().st_size != item["bytes"]
+                                or web._file_sha(path) != item["sha256"]):
+                            warnings.append(f"page_media_mismatch:{chat['chat_id']}")
+                            break
         checked.append({"chat_id": chat["chat_id"], "message_count": con.execute("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0],
                         "page_status": page_status, "pending_conflicts": state.pending_conflict_count(con, chat_id),
                         "assets": con.execute("SELECT COUNT(*) FROM message_assets WHERE message_id IN (SELECT id FROM messages WHERE chat_id=?)", (chat_id,)).fetchone()[0]})
@@ -1808,6 +2682,39 @@ def _verify_library(con, lib_dir: Path, chats: list) -> tuple[list[str], list[st
         except OSError:
             problems.append(f"asset_unreadable:{row['sha256'][:12]}")
     objects_root = Path(lib_dir) / "objects"
+    known_media: set[str] = set()
+    media_refs: set[str] = set()
+    if int(info["format_version"]) >= 3 and schema._table_exists(con, "media_objects"):
+        for row in con.execute("SELECT sha256,bytes,object_path FROM media_objects"):
+            sha = row["sha256"]
+            known_media.add(sha)
+            expected_path = f"objects/media/{sha[:2]}/{sha}.bin"
+            path = Path(lib_dir) / row["object_path"]
+            try:
+                if (row["object_path"] != expected_path
+                        or not safe_path(objects_root, path) or not path.is_file()):
+                    problems.append(f"media_object_missing:{sha[:12]}")
+                    continue
+                if path.stat().st_size != row["bytes"] or web._file_sha(path) != sha:
+                    problems.append(f"media_object_digest_mismatch:{sha[:12]}")
+            except OSError:
+                problems.append(f"media_object_unreadable:{sha[:12]}")
+        for row in con.execute(
+                "SELECT id,preferred_sha256 FROM message_media "
+                "WHERE archive_status='saved' AND preferred_sha256 IS NOT NULL"):
+            sha = row["preferred_sha256"]
+            media_refs.add(sha)
+            if sha not in known_media:
+                problems.append(f"message_media_missing_object:{row['id']}")
+        for row in con.execute(
+                "SELECT id,sha256 FROM media_derivatives WHERE status='ready'"):
+            media_refs.add(row["sha256"])
+            if row["sha256"] not in known_media:
+                problems.append(f"derivative_missing_object:{row['id']}")
+        for row in con.execute("SELECT sha256 FROM page_media"):
+            media_refs.add(row["sha256"])
+            if row["sha256"] not in known_media:
+                problems.append("page_media_missing_object")
     if objects_root.is_dir():
         for path in sorted(objects_root.rglob("*")):
             if not path.is_file():
@@ -1815,6 +2722,11 @@ def _verify_library(con, lib_dir: Path, chats: list) -> tuple[list[str], list[st
             if path.name.startswith(".tmp_"):
                 continue
             relative = path.relative_to(objects_root).as_posix()
+            if relative.startswith("media/"):
+                match = re.fullmatch(r"media/([0-9a-f]{2})/([0-9a-f]{64})\.bin", relative)
+                if match is None or match.group(1) != match.group(2)[:2] or match.group(2) not in known_media:
+                    warnings.append(f"orphan_media_object:{relative[:48]}")
+                continue
             match = re.fullmatch(r"([0-9a-f]{2})/([0-9a-f]{64})\.(jpg|png|gif|webp)", relative)
             if match is None or match.group(1) != match.group(2)[:2] or match.group(2) not in known_objects:
                 warnings.append(f"orphan_object:{relative[:48]}")
@@ -1826,6 +2738,7 @@ def _verify_library(con, lib_dir: Path, chats: list) -> tuple[list[str], list[st
 
 
 def cmd_verify(args) -> dict:
+    _check_cancel("verify")
     lib_dir, info, con = _context(args)
     try:
         chats = [state.resolve_chat(con, args.chat)] if args.chat else [dict(row) for row in con.execute("SELECT * FROM chats ORDER BY id")]
@@ -1844,6 +2757,7 @@ RECOVERY_ID_RE = re.compile(r"rec_[0-9A-Za-z_]+")
 MAX_MANIFEST_BYTES = 2_000_000
 MAX_MANIFEST_OBJECTS = 100_000
 MAX_DB_BYTES = 16 * 1024 ** 3
+MEDIA_OBJECT_PATH_RE = re.compile(r"objects/media/([0-9a-f]{2})/([0-9a-f]{64})\.bin")
 
 
 def _manifest_problems(manifest, *, kind: str, library_id: str | None = None) -> list[str]:
@@ -1899,6 +2813,42 @@ def _manifest_problems(manifest, *, kind: str, library_id: str | None = None) ->
     if isinstance(manifest.get("asset_count"), int) and not isinstance(manifest.get("asset_count"), bool):
         if manifest["asset_count"] != len(objects):
             problems.append("manifest_asset_count")
+    media_objects = manifest.get("media_objects", [])
+    if manifest.get("format_version") == 3:
+        if not isinstance(media_objects, list) or len(media_objects) > MAX_MANIFEST_OBJECTS:
+            problems.append("manifest_media_objects")
+            return list(dict.fromkeys(problems))
+        seen_media: set[str] = set()
+        for item in media_objects:
+            if not isinstance(item, dict):
+                problems.append("manifest_media_entry")
+                break
+            sha = item.get("sha256")
+            size = item.get("bytes")
+            path = item.get("object_path")
+            if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha) or sha in seen_media:
+                problems.append("manifest_media_sha256")
+                break
+            if (not isinstance(size, int) or isinstance(size, bool)
+                    or size < 0 or size > MAX_DB_BYTES):
+                problems.append("manifest_media_bytes")
+                break
+            match = MEDIA_OBJECT_PATH_RE.fullmatch(path) if isinstance(path, str) else None
+            if match is None or match.group(2) != sha or match.group(1) != sha[:2]:
+                problems.append("manifest_media_path")
+                break
+            if not isinstance(item.get("media_type"), str) or not isinstance(item.get("container"), str):
+                problems.append("manifest_media_metadata")
+                break
+            seen_media.add(sha)
+        if manifest.get("media_object_count") != len(media_objects):
+            problems.append("manifest_media_object_count")
+        if (not isinstance(manifest.get("message_media_count"), int)
+                or isinstance(manifest.get("message_media_count"), bool)
+                or manifest.get("message_media_count", -1) < 0):
+            problems.append("manifest_message_media_count")
+    elif media_objects:
+        problems.append("manifest_media_unexpected")
     return list(dict.fromkeys(problems))
 
 
@@ -1953,6 +2903,23 @@ def _verify_backup(backup_dir: Path, manifest: dict, objects_source: Path, *,
                 if item is None or item.get("bytes") != row["bytes"] or item.get("ext") != row["ext"]:
                     problems.append("backup_asset_manifest_mismatch")
                     break
+            if manifest.get("format_version") == 3:
+                media_manifest = {item["sha256"]: item for item in manifest.get("media_objects", [])}
+                media_rows = [dict(row) for row in con.execute(
+                    "SELECT sha256,bytes,media_type,container,codec,object_path FROM media_objects")]
+                if manifest.get("media_object_count") != len(media_rows):
+                    problems.append("backup_count_media_object")
+                if manifest.get("message_media_count") != con.execute(
+                        "SELECT COUNT(*) FROM message_media").fetchone()[0]:
+                    problems.append("backup_count_message_media")
+                for row in media_rows:
+                    item = media_manifest.get(row["sha256"])
+                    if (item is None or item.get("bytes") != row["bytes"]
+                            or item.get("media_type") != row["media_type"]
+                            or item.get("container") != row["container"]
+                            or item.get("object_path") != row["object_path"]):
+                        problems.append("backup_media_manifest_mismatch")
+                        break
         finally:
             con.close()
     except sqlite3.DatabaseError:
@@ -1967,10 +2934,22 @@ def _verify_backup(backup_dir: Path, manifest: dict, objects_source: Path, *,
         except OSError:
             problems.append("backup_object_unreadable")
             break
+    for item in manifest.get("media_objects", []):
+        path = objects_source / "media" / item["sha256"][:2] / f"{item['sha256']}.bin"
+        try:
+            if (not safe_path(objects_source, path) or not path.is_file()
+                    or path.stat().st_size != item["bytes"]
+                    or web._file_sha(path) != item["sha256"]):
+                problems.append("backup_media_object_mismatch")
+                break
+        except OSError:
+            problems.append("backup_media_object_unreadable")
+            break
     return list(dict.fromkeys(problems))
 
 
 def cmd_backup(args) -> dict:
+    _check_cancel("backup")
     lib_dir, info, con = _context(args)
     try:
         with schema.LibraryLock(lib_dir):
@@ -1989,11 +2968,20 @@ def cmd_backup(args) -> dict:
                 objects = [dict(row) for row in con.execute(
                     "SELECT a.sha256,a.bytes,a.ext,a.object_path FROM assets a "
                     "WHERE EXISTS (SELECT 1 FROM message_assets ma WHERE ma.asset_sha256=a.sha256) ORDER BY a.sha256")]
+                media_objects = []
+                message_media_count = 0
+                if int(info["format_version"]) >= 3 and schema._table_exists(con, "media_objects"):
+                    media_objects = [dict(row) for row in con.execute(
+                        "SELECT sha256,bytes,media_type,container,codec,object_path "
+                        "FROM media_objects ORDER BY sha256")]
+                    message_media_count = con.execute(
+                        "SELECT COUNT(*) FROM message_media").fetchone()[0]
                 try:
                     db_bytes = (lib_dir / schema.LIBRARY_DB).stat().st_size
                 except OSError:
                     db_bytes = 0
-                _check_space(backup_dir, db_bytes + sum(item["bytes"] for item in objects) + 1_048_576)
+                _check_space(backup_dir, db_bytes + sum(item["bytes"] for item in objects)
+                             + sum(item["bytes"] for item in media_objects) + 1_048_576)
                 snapshot = backup_dir / schema.LIBRARY_DB
                 schema._snapshot_db(con, snapshot)
                 for item in objects:
@@ -2001,6 +2989,14 @@ def cmd_backup(args) -> dict:
                     if not source.is_file() or web._file_sha(source) != item["sha256"]:
                         raise ArchiveError("backup", "object_corrupt", "资料库图片对象缺失或损坏，无法备份", "先运行 verify 定位问题")
                     target = backup_dir / "objects" / item["sha256"][:2] / f"{item['sha256']}.{item['ext']}"
+                    ensure_private_dir(target.parent)
+                    shutil.copy2(source, target)
+                for item in media_objects:
+                    source = lib_dir / item["object_path"]
+                    if not source.is_file() or web._file_sha(source) != item["sha256"]:
+                        raise ArchiveError("backup", "media_object_corrupt",
+                                           "资料库媒体对象缺失或损坏，无法备份", "先运行 verify 定位问题")
+                    target = backup_dir / "objects" / "media" / item["sha256"][:2] / f"{item['sha256']}.bin"
                     ensure_private_dir(target.parent)
                     shutil.copy2(source, target)
                 manifest = {
@@ -2011,6 +3007,12 @@ def cmd_backup(args) -> dict:
                     "message_count": con.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
                     "asset_count": len(objects),
                     "objects": [{"sha256": item["sha256"], "bytes": item["bytes"], "ext": item["ext"]} for item in objects],
+                    "media_object_count": len(media_objects),
+                    "message_media_count": message_media_count,
+                    "media_objects": [{"sha256": item["sha256"], "bytes": item["bytes"],
+                                       "media_type": item["media_type"], "container": item["container"],
+                                       "codec": item.get("codec") or "", "object_path": item["object_path"]}
+                                      for item in media_objects],
                 }
                 problems = _verify_backup(backup_dir, manifest, backup_dir / "objects",
                                           kind="backup", library_id=info["library_id"])
@@ -2030,6 +3032,8 @@ def cmd_backup(args) -> dict:
             return {"status": "complete", "operation": "backup", "library_id": info["library_id"],
                     "backup_dir": str(backup_dir), "verified": True, "message_count": manifest["message_count"],
                     "chat_count": manifest["chat_count"], "asset_count": manifest["asset_count"],
+                    "media_object_count": manifest["media_object_count"],
+                    "message_media_count": manifest["message_media_count"],
                     "db_bytes": manifest["db_bytes"], "db_sha256": manifest["db_sha256"],
                     "manifest_file": str(backup_dir / "manifest.json")}
     finally:
@@ -2037,6 +3041,7 @@ def cmd_backup(args) -> dict:
 
 
 def cmd_restore(args) -> dict:
+    _check_cancel("restore")
     if bool(args.backup) == bool(args.recovery):
         raise ArchiveError("arg_validate", "invalid_arguments", "请指定 --backup 或 --recovery 之一", "恢复独立备份或本地恢复点")
     if args.backup:
@@ -2055,6 +3060,8 @@ def cmd_restore(args) -> dict:
         objects_source = backup_dir / "objects"
         if objects_source.is_symlink() or (manifest.get("objects") and not objects_source.is_dir()):
             raise ArchiveError("restore", "backup_invalid", "备份图片目录缺失或为链接", "请使用完整备份")
+        if manifest.get("media_objects") and not (objects_source / "media").is_dir():
+            raise ArchiveError("restore", "backup_invalid", "备份媒体目录缺失", "请使用完整备份")
         kind = "backup"
         expected_library_id = None
     else:
@@ -2114,6 +3121,15 @@ def cmd_restore(args) -> dict:
             shutil.copy2(source, target)
             if not safe_path(destination, target) or web._file_sha(target) != item["sha256"]:
                 raise ArchiveError("restore", "restore_verify_failed", "试恢复后的图片校验未通过", "原资料库未被改动")
+        for item in manifest.get("media_objects", []):
+            source = objects_source / "media" / item["sha256"][:2] / f"{item['sha256']}.bin"
+            target = destination / "objects" / "media" / item["sha256"][:2] / f"{item['sha256']}.bin"
+            if not safe_path(objects_source, source):
+                raise ArchiveError("restore", "backup_invalid", "备份媒体路径不合法", "请使用完整备份")
+            ensure_private_dir(target.parent)
+            shutil.copy2(source, target)
+            if not safe_path(destination, target) or web._file_sha(target) != item["sha256"]:
+                raise ArchiveError("restore", "restore_verify_failed", "试恢复后的媒体校验未通过", "原资料库未被改动")
         for name in ("pages", "recovery", "staging"):
             ensure_private_dir(destination / name)
         con = schema.open_library(destination)
@@ -2146,6 +3162,8 @@ def cmd_restore(args) -> dict:
                     "source_format_version": source_format, "format_version": FORMAT_VERSION,
                     "message_count": manifest.get("message_count", 0), "chat_count": manifest.get("chat_count", 0),
                     "asset_count": manifest.get("asset_count", 0), "pages": pages,
+                    "media_object_count": manifest.get("media_object_count", 0),
+                    "message_media_count": manifest.get("message_media_count", 0),
                     "warnings": warnings, "message": "已恢复到新目录并重建网页；原资料库未被改动"}
         finally:
             con.close()
@@ -2160,12 +3178,15 @@ def cmd_restore(args) -> dict:
 
 
 def cmd_export(args) -> dict:
+    _check_cancel("export")
     lib_dir, info, con = _context(args)
     try:
         chat = state.resolve_chat(con, args.chat)
         with schema.LibraryLock(lib_dir):
+            media_kinds = _parse_media_kinds(getattr(args, "media", "") or "")
             result = web.export_chat(con, lib_dir, chat["id"], args.output,
-                                     include_images=not args.no_images, include_html=not args.no_html)
+                                     include_images=not args.no_images, include_html=not args.no_html,
+                                     include_media=media_kinds)
             result["operation"] = "export"
             result["library_id"] = info["library_id"]
             result["feedback"] = _feedback(result)
@@ -2201,6 +3222,9 @@ def cmd_search(args) -> dict:
             con, lib_dir, query=args.query, chat_ids=chat_ids, sender=getattr(args, "sender", None),
             type_=getattr(args, "type", None), start=start, end=end,
             limit=args.limit, offset=args.offset, sort=args.sort,
+            media_kind=getattr(args, "media_kind", None),
+            media_status=getattr(args, "media_status", None),
+            source=getattr(args, "source", "all") or "all",
         )
         if int(info["format_version"]) >= 2:
             import archive_taxonomy as taxonomy
@@ -2221,6 +3245,7 @@ def cmd_search(args) -> dict:
 
 
 def cmd_reindex(args) -> dict:
+    _check_cancel("reindex")
     lib_dir, info, con = _context(args)
     try:
         chat_ids = None
@@ -2254,11 +3279,13 @@ def cmd_stats(args) -> dict:
 
 
 def cmd_checkup(args) -> dict:
+    _check_cancel("checkup")
     import archive_checkup
     return archive_checkup.cmd_checkup(args)
 
 
 def cmd_repair(args) -> dict:
+    _check_cancel("repair")
     import archive_checkup
     return archive_checkup.cmd_repair(args)
 
@@ -2283,7 +3310,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--alias", default="", help="资料库别名")
     p.set_defaults(handler=cmd_init)
 
-    p = sub.add_parser("migrate", help="把 v4.0 格式 1 资料库迁移到格式 2（先建恢复点）")
+    p = sub.add_parser("migrate", help="把格式 1/2 资料库迁移到格式 3（先建恢复点）")
     _common(p)
     p.add_argument("--dry-run", action="store_true", help="只检查迁移计划，不修改资料库")
     p.set_defaults(handler=cmd_migrate)
@@ -2305,6 +3332,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preview", action="store_true", help="只预览变化，不写入资料库")
     p.add_argument("--apply", action="store_true", help="确认后写入资料库")
     p.add_argument("--preview-id", default=None, help="确认预览后传入，输入或资料库变化时会要求重新预览")
+    p.add_argument("--include-media", default=None, help="本轮归档的媒体类型：voice,video,file，逗号分隔")
+    p.add_argument("--no-media", action="store_true", help="本轮不归档任何媒体（保留已有媒体）")
     p.set_defaults(handler=cmd_import)
 
     p = sub.add_parser("bind", help="绑定微信账号和会话并完成首次归档")
@@ -2340,6 +3369,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-images", action="store_true")
     p.set_defaults(handler=cmd_retry_images)
 
+    p = sub.add_parser("retry-media", help="只补缺失/失败/待核对的语音、视频和文件附件")
+    _common(p)
+    p.add_argument("--input", action="append", required=True, help="含 media[] 的聊天记录 JSON 或目录；可重复")
+    p.add_argument("--chat", default=None, help="只处理指定会话")
+    p.add_argument("--kinds", default="voice,video,file", help="媒体类型，逗号分隔")
+    p.add_argument("--preview", action="store_true", help="只预览可补录项，不写入")
+    p.add_argument("--apply", action="store_true", help="确认后补录")
+    p.add_argument("--preview-id", default=None, help="确认预览后传入")
+    p.add_argument("--rebuild-derivatives", action="store_true", help="只重建缺失的语音播放副本")
+    p.set_defaults(handler=cmd_retry_media)
+
     p = sub.add_parser("rebuild-page", help="离线从资料库重建固定网页")
     _common(p)
     p.add_argument("--chat", default=None)
@@ -2365,6 +3405,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--no-images", action="store_true")
     p.add_argument("--no-html", action="store_true")
+    p.add_argument("--media", default="", help="另存媒体类型：voice,video,file，逗号分隔；默认不复制大媒体")
     p.set_defaults(handler=cmd_export)
 
     p = sub.add_parser("search", help="跨会话搜索归档消息")
@@ -2380,6 +3421,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sort", choices=["relevance", "time"], default="relevance")
     p.add_argument("--category", default=None, help="按分类筛选")
     p.add_argument("--tag", default=None, help="按标签筛选")
+    p.add_argument("--media-kind", default=None, help="按媒体类型筛选：voice/video/file")
+    p.add_argument("--media-status", default=None, help="按媒体状态筛选：saved/missing/failed/review/playable/unsupported")
+    p.add_argument("--source", choices=["all", "original", "transcript"], default="all",
+                   help="搜索范围：all 原文+转写，original 仅原文，transcript 仅转写")
     p.set_defaults(handler=cmd_search)
 
     p = sub.add_parser("reindex", help="重建或增量同步跨会话搜索索引")
@@ -2470,6 +3515,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pages", action="store_true", help="重建不健康网页并清理孤立页图")
     p.add_argument("--search-index", action="store_true", help="重建搜索索引")
     p.add_argument("--staging", action="store_true", help="清理过期预览与临时文件")
+    p.add_argument("--media", action="store_true", help="重建缺失语音播放副本并清理孤立网页媒体副本")
     p.add_argument("--dry-run", action="store_true", help="只列出将处理项")
     p.add_argument("--apply", action="store_true", help="执行修复")
     p.add_argument("--replace-modified", action="store_true", help="重建时覆盖手工修改网页（先留副本）")
