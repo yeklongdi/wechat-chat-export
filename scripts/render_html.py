@@ -137,7 +137,7 @@ def _entry(item: dict, base_dir: Path | None, *, forwarded=False) -> dict:
         row["content"] = re.sub(r"^\[[^]\n]+\]\s*(?=<(?:msg|voipmsg|location|sysmsg|\?xml)\b)", "", row["content"])
     if not item.get("app_message") and ("reference" not in item or code in ("42", "48", "50")):
         row["content"] = readable(row["content"], code, row["type"])
-    if not row["time"] and isinstance(item.get("timestamp"), int):
+    if not row["time"] and not item.get("time_unknown") and isinstance(item.get("timestamp"), int):
         row["time"] = datetime.fromtimestamp(item["timestamp"], SHANGHAI).isoformat()
     if "reference" in item:
         ref = _object(item["reference"])

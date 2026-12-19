@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -22,6 +23,8 @@ import archive_schema as schema
 import archive_search as search
 import archive_state as state
 import archive_web as web
+import first_export
+import render_overview
 from archive_schema import (
     ArchiveError, FORMAT_VERSION, LibraryBusy, LibrarySelectionError, SHANGHAI, ensure_private_dir,
     iso_ts, now_iso, parse_iso, safe_path,
@@ -111,7 +114,8 @@ def _progress(value: float, detail: dict | None = None, **extra) -> None:
 # 只有会改变消息/会话内容的写命令才自动同步搜索索引。migrate、repair、
 # rebuild-page、category、tag 不改搜索文档；repair --search-index 自己负责
 # 重建，失败时也不应被这里的自动重试掩盖。
-WRITE_OPERATIONS = {"import", "bind", "update", "backfill", "retry-images", "retry-media", "resolve"}
+WRITE_OPERATIONS = {"import", "bind", "update", "backfill", "retry-images", "retry-media", "resolve",
+                    "first-export"}
 MEDIA_KINDS = ("voice", "video", "file")
 
 
@@ -3291,6 +3295,374 @@ def cmd_repair(args) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# v6 首次导出：已有文件批次导出、手动选段与总览重建
+# ---------------------------------------------------------------------------
+
+def _first_state_dir(root: Path) -> Path:
+    return Path(root) / "staging" / "first-export"
+
+
+def _first_target_library(root: Path, selector: str | None):
+    """返回 (lib_dir, info)；没有资料库时返回 (None, None)。"""
+    if selector:
+        lib_dir, info = schema.resolve_library(root, selector)
+        return lib_dir, info
+    found = schema.discover_libraries(root)
+    if not found:
+        return None, None
+    if len(found) > 1:
+        raise LibrarySelectionError([{"library_id": m["library_id"], "alias": m.get("alias", ""),
+                                      "chat_count": m.get("chat_count", 0)} for m in found])
+    return Path(found[0]["library_dir"]), found[0]
+
+
+def _first_new_chat_preview(pkg) -> dict:
+    """空库预览：不创建资料库，只按输入包计算新增与缺失项。"""
+    import media_manifest
+    matrix = media_manifest.match_media(pkg.messages, pkg.media_candidates, hash_files=False)
+    media_summary = _media_summary(matrix)
+    counts = _empty_counts()
+    counts["new"] = len(pkg.messages)
+    images = _empty_images()
+    images["images_added"] = len(pkg.image_files or {})
+    images["images_missing"] = sum(1 for warning in (pkg.warnings or [])
+                                   if isinstance(warning, dict) and warning.get("code") == "image_file_missing")
+    kinds = sorted({candidate.get("kind") for candidate in (pkg.media_candidates or [])
+                    if candidate.get("kind")})
+    return {
+        "chat_id": "new", "name": pkg.chat_name, "username": pkg.chat_username,
+        "new_chat": True, "counts": counts, "images": images,
+        "sources_reused": 0, "gaps_before": [], "gaps_after": [],
+        "content_changed": True, "page_would_update": True, "metadata_changed": False,
+        "name_status": "new", "name_review": None, "aliases_added": [],
+        "estimated_new_bytes": first_export.estimate_package_bytes(pkg),
+        "media": {"summary": media_summary, "would_change": bool(pkg.media_candidates),
+                  "requested_kinds": kinds},
+        "estimated_media_bytes": sum(int(candidate.get("bytes") or 0)
+                                     for candidate in (pkg.media_candidates or [])),
+        "message_count_after": len(pkg.messages),
+    }
+
+
+def cmd_first_export(args) -> dict:
+    if bool(args.preview) == bool(args.apply):
+        raise ArchiveError("arg_validate", "invalid_arguments", "请选择 --preview 或 --apply 之一",
+                           "先预览，确认后再应用")
+    _check_cancel("first_export")
+    root = _root(args)
+    scan = first_export.scan_source(Path(args.input))
+    all_chats = scan["chats"]
+    if not all_chats:
+        detail = "；".join(f"{item['folder']}：{item['reason']}" for item in scan["skipped"][:3])
+        raise ArchiveError("first_export", "input_not_found", "来源目录中没有可导入的聊天记录",
+                           detail or "请选择包含 聊天记录.json 的导出目录")
+    selectors = [str(item) for item in (args.chat or []) if str(item)]
+    if selectors:
+        by_folder = {item["folder"]: item for item in all_chats}
+        unknown = [name for name in selectors if name not in by_folder]
+        if unknown:
+            raise ArchiveError("first_export", "invalid_arguments", "所选会话不在来源目录中",
+                               "重新选择来源中的会话")
+        wanted = set(selectors)
+        selected = [item for item in all_chats if item["folder"] in wanted]
+    else:
+        selected = list(all_chats)
+    packages = []
+    for item in selected:
+        try:
+            packages.append(load_import_input(Path(item["path"])))
+        except ArchiveError as exc:
+            exc.reason = f"{item['folder']}：{exc.reason}"
+            raise
+    digest = _combined_digest(packages)
+    media_kinds = {candidate.get("kind") for pkg in packages
+                   for candidate in (pkg.media_candidates or []) if candidate.get("kind")}
+    now = now_iso()
+    output_root = first_export.local_target(args.output)
+    lib_dir, info = _first_target_library(root, args.library)
+    new_library = lib_dir is None
+    state_dir = _first_state_dir(root)
+
+    if args.preview:
+        _check_cancel("first_export")
+        _progress(0.05, {"stage": "first_export"})
+        revision = 0
+        if new_library:
+            chats_preview = [_first_new_chat_preview(pkg) for pkg in packages]
+        else:
+            con = schema.open_library(lib_dir)
+            try:
+                _require_current_format(con)
+                with schema.LibraryLock(lib_dir):
+                    _recover_incomplete(con, lib_dir, now)
+                    revision = con.execute("SELECT revision FROM library WHERE id=1").fetchone()[0]
+                    preview = _preview_import(con, lib_dir, packages, now, media_kinds)
+                    chats_preview = preview["chats"]
+            finally:
+                con.close()
+        planned = first_export.unique_batch_dir(output_root, first_export.BATCH_PREFIX)
+        free = first_export.free_space(output_root)
+        estimated = sum(first_export.estimate_package_bytes(pkg) for pkg in packages)
+        overview_chats = [{"folder": item["folder"], "chat": item["chat"],
+                           "chat_username": item["chat_username"],
+                           "message_count": item["message_count"]} for item in selected]
+        warnings = []
+        for item in selected:
+            for warning in item.get("warnings") or []:
+                if isinstance(warning, dict):
+                    warnings.append({"folder": item["folder"], **warning})
+            if item.get("no_reliable_id_count"):
+                warnings.append({"folder": item["folder"], "code": "no_reliable_id",
+                                 "message": f"{item['no_reliable_id_count']} 条消息缺少可靠消息标识，不会自动合并，重复导入需人工核对"})
+        preview_id = "prev_" + secrets.token_hex(8)
+        record = {
+            "preview_id": preview_id, "kind": "first-export",
+            "library_id": info["library_id"] if info else "",
+            "library_dir": str(lib_dir) if lib_dir else "",
+            "new_library": new_library, "alias": args.alias or "",
+            "source": scan["source"], "folders": [item["folder"] for item in selected],
+            "input_digest": digest, "library_revision": revision,
+            "media_kinds": sorted(media_kinds),
+            "output_root": str(output_root), "output_dir": str(planned),
+            "overview_chats": overview_chats,
+        }
+        first_export.store_preview(state_dir, record)
+        result = {
+            "status": "preview", "operation": "first-export", "preview_id": preview_id,
+            "library_id": info["library_id"] if info else "",
+            "new_library": new_library, "alias": args.alias or "",
+            "source": scan["source"], "source_chats": all_chats,
+            "selected_folders": record["folders"], "skipped": scan["skipped"],
+            "chats": chats_preview,
+            "inputs": [_input_summary(pkg) for pkg in packages],
+            "counts": _sum_results(chats_preview, "counts"),
+            "output_dir": str(planned), "output_root": str(output_root),
+            "free_bytes": free, "estimated_bytes": estimated,
+            "space_ok": free > estimated + 16 * 1024 * 1024,
+            "overview_chats": overview_chats, "warnings": warnings,
+            "notice": "确认后将写入资料库，并在新的独立批次目录生成 TXT、JSON、HTML、验证报告与批次总览；批次总览只包含本次所选会话。",
+        }
+        _progress(1.0, {"stage": "preview_done"})
+        return result
+
+    record = first_export.load_preview(state_dir, args.preview_id)
+    if record is None or record.get("kind") != "first-export":
+        raise ArchiveError("first_export", "needs_preview", "预览已失效，请重新预览",
+                           "重新生成预览后再确认", exit_code=2)
+    if (record.get("source") != scan["source"]
+            or record.get("folders") != [item["folder"] for item in selected]
+            or record.get("input_digest") != digest
+            or record.get("media_kinds") != sorted(media_kinds)
+            or record.get("output_root") != str(output_root)
+            or bool(record.get("new_library")) != new_library
+            or (not new_library and record.get("library_id") != info["library_id"])):
+        raise ArchiveError("first_export", "needs_preview", "来源、范围或资料库已变化，请重新预览",
+                           "重新生成预览后再确认", exit_code=2)
+    output_dir = Path(record["output_dir"])
+    if output_dir.exists():
+        raise ArchiveError("first_export", "output_exists", "输出目录已存在，请重新预览",
+                           "重新预览会分配新的批次目录")
+    _check_cancel("first_export")
+    if new_library:
+        created = schema.init_library(root, args.alias or "")
+        lib_dir = Path(created["library_dir"])
+        info = created
+    con = schema.open_library(lib_dir)
+    try:
+        _require_current_format(con)
+        with schema.LibraryLock(lib_dir):
+            _recover_incomplete(con, lib_dir, now)
+            revision = con.execute("SELECT revision FROM library WHERE id=1").fetchone()[0]
+            if not new_library and revision != record.get("library_revision"):
+                raise ArchiveError("first_export", "needs_preview", "资料库已变化，请重新预览",
+                                   "重新生成预览后再确认", exit_code=2)
+            _check_space(lib_dir, sum(pkg.json_path.stat().st_size for pkg in packages) * 2)
+            recovery_id, recovery_created = _recovery_guard(con, lib_dir, "import")
+            results: list[dict] = []
+            any_changed = False
+            committed_any = False
+            cancelled_before = False
+            groups: dict[str, list] = {}
+            for pkg in packages:
+                groups.setdefault(pkg.chat_username, []).append(pkg)
+            total_groups = max(1, len(groups))
+            for index, group in enumerate(groups.values()):
+                if _cancel_requested():
+                    results.append({"status": "cancelled", "operation": "import",
+                                    "chat": group[0].chat_name, "error_code": "cancelled",
+                                    "reason": "提交前已取消，未写入该会话"})
+                    cancelled_before = True
+                    break
+                try:
+                    _progress(0.1 + 0.45 * index / total_groups,
+                              {"stage": "first_export_import", "chat": group[0].chat_name})
+                    item = _apply_import_chat(con, lib_dir, group, now, recovery_id, media_kinds)
+                    committed_any = True
+                    if item.get("data_changed"):
+                        any_changed = True
+                    results.append(item)
+                except Exception as exc:
+                    code = getattr(exc, "error_code", "archive_failed")
+                    if code == "cancelled":
+                        results.append({"status": "cancelled", "operation": "import",
+                                        "chat": group[0].chat_name, "error_code": "cancelled",
+                                        "reason": "提交前已取消，未写入该会话"})
+                        if not committed_any:
+                            cancelled_before = True
+                        break
+                    _record_failed_run(con, "import", None, group[0].range_start, group[0].range_end, now, exc)
+                    results.append({"status": "failed", "operation": "import", "chat": group[0].chat_name,
+                                    "chat_username": group[0].chat_username, "error_code": code,
+                                    "reason": str(exc)[:200]})
+            final_recovery_id = _finish_recovery(con, lib_dir, recovery_id, recovery_created, any_changed)
+            for item in results:
+                if item.get("status") in {"complete", "partial"}:
+                    item["recovery_id"] = final_recovery_id
+            if cancelled_before and not committed_any:
+                return {"status": "cancelled", "operation": "first-export",
+                        "library_id": info["library_id"], "new_library": new_library,
+                        "write_status": "unchanged", "chats": results, "exports": [],
+                        "validation": {"status": "skipped", "chats": []},
+                        "overview": {"status": "skipped", "reason": "cancelled_before_commit"},
+                        "output_dir": str(output_dir), "recovery_id": final_recovery_id,
+                        "message": "已取消：提交前取消，未写入资料库"}
+            exports: list[dict] = []
+            overview = {"status": "skipped", "reason": "no_chats"}
+            if not _cancel_requested():
+                ensure_private_dir(output_dir)
+                used: set[str] = set()
+                exportable = [item for item in results
+                              if item.get("status") in {"complete", "partial"} and item.get("chat_id")]
+                for index, item in enumerate(exportable):
+                    if _cancel_requested():
+                        exports.append({"chat_id": item.get("chat_id"), "chat": item.get("chat"),
+                                        "status": "cancelled", "reason": "提交后取消，未导出该会话"})
+                        continue
+                    _progress(0.6 + 0.25 * index / max(1, len(exportable)),
+                              {"stage": "first_export_export", "chat": item.get("chat")})
+                    folder_name = first_export.safe_folder_name(item.get("chat"), used)
+                    target = output_dir / folder_name
+                    try:
+                        row = con.execute("SELECT id FROM chats WHERE chat_id=?", (item["chat_id"],)).fetchone()
+                        if row is None:
+                            raise ValueError("chat_missing")
+                        exported = web.export_chat(con, lib_dir, row["id"], target,
+                                                   include_images=True, include_html=True,
+                                                   include_media=media_kinds)
+                        exports.append({
+                            "chat_id": item["chat_id"], "chat": item.get("chat"),
+                            "folder": folder_name, "status": "complete",
+                            "files": {"txt": exported.get("text_file"), "json": exported.get("json_file"),
+                                      "html": exported.get("html_file"),
+                                      "report": exported.get("validation_file")},
+                            "message_count": exported.get("messages"),
+                            "validation": {"status": "passed",
+                                           "completeness": exported.get("completeness")},
+                        })
+                    except Exception as exc:
+                        exports.append({"chat_id": item.get("chat_id"), "chat": item.get("chat"),
+                                        "folder": folder_name, "status": "failed",
+                                        "error_code": "export_failed",
+                                        "reason": str(getattr(exc, "reason", "") or exc)[:200]})
+                if _cancel_requested():
+                    overview = {"status": "cancelled", "reason": "提交后取消，未生成总览"}
+                elif any(entry["status"] == "complete" for entry in exports):
+                    _progress(0.9, {"stage": "first_export_overview"})
+                    try:
+                        built = render_overview.build_overview(output_dir)
+                        overview = {"status": "complete", "file": built["overview_file"],
+                                    "chat_count": built["chat_count"], "message_count": built["message_count"],
+                                    "html_sha256": built["html_sha256"], "skipped": built.get("skipped", [])}
+                    except Exception as exc:
+                        overview = {"status": "failed", "error_code": "overview_failed",
+                                    "reason": str(getattr(exc, "reason", "") or exc)[:200],
+                                    "hint": "会话文件与验证报告已保留；可只重建总览，无需重读来源"}
+                else:
+                    overview = {"status": "skipped", "reason": "no_exported_chats"}
+            else:
+                overview = {"status": "cancelled", "reason": "提交后取消，未生成独立导出与总览"}
+            import_ok = any(item.get("status") in {"complete", "partial"} for item in results)
+            import_failed = any(item.get("status") == "failed" for item in results)
+            export_ok = any(entry["status"] == "complete" for entry in exports)
+            export_failed = any(entry["status"] == "failed" for entry in exports)
+            validation_chats = [{"chat": entry["chat"], **entry["validation"]}
+                                for entry in exports if entry["status"] == "complete"]
+            validation = {
+                "status": ("passed" if validation_chats and all(v.get("status") == "passed" for v in validation_chats)
+                           else "failed" if validation_chats else "skipped"),
+                "chats": validation_chats,
+            }
+            if not import_ok:
+                overall = "failed"
+            elif (import_failed or export_failed or not export_ok
+                  or overview["status"] != "complete" or _cancel_requested()):
+                overall = "partial"
+            else:
+                overall = "complete"
+            message = {
+                "complete": "首次导出完成：资料库已更新，独立文件、验证报告与批次总览均已生成",
+                "partial": "首次导出部分完成：已写入的内容保留；请查看会话文件、验证报告与总览状态",
+                "failed": "首次导出失败：未写入可用的会话结果",
+            }[overall]
+            warnings = []
+            for item in selected:
+                for warning in item.get("warnings") or []:
+                    if isinstance(warning, dict):
+                        warnings.append({"folder": item["folder"], **warning})
+                if item.get("no_reliable_id_count"):
+                    warnings.append({"folder": item["folder"], "code": "no_reliable_id",
+                                     "message": f"{item['no_reliable_id_count']} 条消息缺少可靠消息标识，不会自动合并，重复导入需人工核对"})
+            args.library = info["library_id"]
+            _progress(1.0, {"stage": "first_export_done", "status": overall})
+            return {
+                "status": overall, "operation": "first-export",
+                "library_id": info["library_id"], "new_library": new_library,
+                "write_status": "committed" if committed_any else "unchanged",
+                "counts": _sum_results(results, "counts"),
+                "chats": results, "exports": exports, "validation": validation,
+                "overview": overview, "output_dir": str(output_dir),
+                "overview_chats": record.get("overview_chats") or [],
+                "recovery_id": final_recovery_id, "warnings": warnings,
+                "message": message,
+            }
+    finally:
+        con.close()
+
+
+def cmd_manual_export(args) -> dict:
+    if bool(args.preview) == bool(args.apply):
+        raise ArchiveError("arg_validate", "invalid_arguments", "请选择 --preview 或 --apply 之一",
+                           "先预览，确认后再应用")
+    _check_cancel("manual_export")
+    text_file = Path(args.text_file).expanduser()
+    if first_export.is_link(text_file) or not text_file.is_file():
+        raise ArchiveError("manual_export", "input_not_found", "找不到待导出的文字", "请重新粘贴并预览")
+    try:
+        text = text_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ArchiveError("manual_export", "invalid_input", "待导出的文字无法读取", "请重新粘贴并预览") from exc
+    state_dir = (Path(args.state_dir).expanduser() if getattr(args, "state_dir", None)
+                 else Path(schema.DEFAULT_LIBRARIES).parent / "staging" / "manual")
+    if args.preview:
+        _progress(0.1, {"stage": "manual_export"})
+        result = first_export.preview_manual(text, args.chat, args.output, state_dir)
+        _progress(1.0, {"stage": "preview_done"})
+        return result
+    _progress(0.3, {"stage": "manual_export"})
+    result = first_export.apply_manual(text_file, args.chat, args.output, state_dir, args.preview_id)
+    _progress(1.0, {"stage": "manual_export_done"})
+    return result
+
+
+def cmd_overview(args) -> dict:
+    _check_cancel("overview_rebuild")
+    _progress(0.1, {"stage": "overview_rebuild"})
+    result = first_export.rebuild_overview(args.dir)
+    _progress(1.0, {"stage": "overview_rebuild_done"})
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 命令行入口
 # ---------------------------------------------------------------------------
 
@@ -3538,6 +3910,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backup", default=None, help="独立备份目录")
     p.add_argument("--recovery", default=None, help="本地恢复点 ID")
     p.set_defaults(handler=cmd_restore)
+
+    p = sub.add_parser("first-export", help="v6 首次导出：已有导出目录 → 资料库 + 隔离批次导出与总览")
+    _common(p)
+    p.add_argument("--input", required=True, help="已有导出目录（单个会话目录或包含多个会话子目录的根目录）")
+    p.add_argument("--chat", action="append", default=None, help="按来源子目录名选择会话；可重复")
+    p.add_argument("--output", type=Path, required=True, help="批次输出根目录；每次确认创建新的隔离批次子目录")
+    p.add_argument("--alias", default="", help="新建资料库时的别名")
+    p.add_argument("--preview", action="store_true", help="只预览，不写资料库也不创建输出目录")
+    p.add_argument("--apply", action="store_true", help="确认后写入资料库并生成独立导出与批次总览")
+    p.add_argument("--preview-id", default=None, help="确认预览后传入；来源、范围或资料库变化时要求重新预览")
+    p.set_defaults(handler=cmd_first_export)
+
+    p = sub.add_parser("manual-export", help="v6 手动选段导出（始终为部分记录，不写资料库、不支持增量）")
+    p.add_argument("--text-file", type=Path, required=True, help="用户主动粘贴/导入的文字文件（UTF-8）")
+    p.add_argument("--chat", required=True, help="会话名称（仅用于本次导出）")
+    p.add_argument("--output", type=Path, required=True, help="批次输出根目录")
+    p.add_argument("--state-dir", type=Path, default=None, help="预览元数据目录（不含正文）")
+    p.add_argument("--preview", action="store_true", help="只预览，不写文件")
+    p.add_argument("--apply", action="store_true", help="确认后写入新的隔离批次目录")
+    p.add_argument("--preview-id", default=None, help="确认预览后传入")
+    p.set_defaults(handler=cmd_manual_export)
+
+    p = sub.add_parser("overview", help="只重建指定批次目录的总览网页（不重读来源）")
+    p.add_argument("--dir", type=Path, required=True, help="包含会话导出子目录的批次目录")
+    p.set_defaults(handler=cmd_overview)
     return parser
 
 

@@ -16,11 +16,17 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import ai_assistant
 import archive_ops as ops
 import archive_reader
 import archive_schema
 from check_env import VERSION
 from export_paths import resource_file
+
+AI_ACTIONS = frozenset({
+    "ai-status", "ai-configure", "ai-clear", "ai-test", "ai-preview",
+    "ai-confirm", "ai-cancel-preview",
+})
 
 
 def chrome():
@@ -167,22 +173,32 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {})
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 16384:
+            if not 0 < length <= 400_000:
                 return self.reply(413, {})
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError
             key = self.headers.get("X-Session", "")
-            with app.lock:
-                if self.path == "/session":
-                    if app.tickets.pop(key, 0) < time.monotonic():
+            if data.get("action") in AI_ACTIONS:
+                # AI 请求可能等待外部服务，不占用全局锁，避免阻塞任务轮询。
+                with app.lock:
+                    if app.stopping or not secrets.compare_digest(key.encode(), app.session.encode()):
                         return self.reply(403, {})
-                    return self.reply(200, {"session": app.session})
-                if app.stopping or not secrets.compare_digest(key.encode(), app.session.encode()):
-                    return self.reply(403, {})
-                app.last = time.monotonic()
-                result = app.action(data)
+                    app.last = time.monotonic()
+                result = app.ai_action(data)
+            else:
+                with app.lock:
+                    if self.path == "/session":
+                        if app.tickets.pop(key, 0) < time.monotonic():
+                            return self.reply(403, {})
+                        return self.reply(200, {"session": app.session})
+                    if app.stopping or not secrets.compare_digest(key.encode(), app.session.encode()):
+                        return self.reply(403, {})
+                    app.last = time.monotonic()
+                    result = app.action(data)
             self.reply(200, result)
+        except ai_assistant.AIError as exc:
+            self.reply(409, {"error": exc.message, "code": exc.code})
         except (KeyError, TypeError, ValueError, AttributeError):
             self.reply(400, {"error": "请求已失效，请刷新后重新选择。"})
         except (RuntimeError, OSError, sqlite3.Error) as exc:
@@ -207,6 +223,9 @@ class Server(ThreadingHTTPServer):
         self.sources = {}
         self.outputs = {}
         self.plans = {}
+        self.batches = {}
+        self.ai = ai_assistant.AIService()
+        self.ai_lock = threading.Lock()
 
     def ticket(self):
         with self.lock:
@@ -226,11 +245,52 @@ class Server(ThreadingHTTPServer):
                     self.action({"action": "stop"})
 
     def server_close(self):
+        try:
+            self.ai.clear()
+        except Exception:
+            pass
         self.queue.shutdown()
         for server in self.readers.values():
             server.shutdown()
             server.server_close()
         super().server_close()
+
+    def ai_action(self, data):
+        with self.ai_lock:
+            return self._ai_action(data)
+
+    def _ai_action(self, data):
+        name = data["action"]
+        if name == "ai-status":
+            return self.ai.status()
+        if name == "ai-configure":
+            return self.ai.configure(str(data.get("base_url") or ""), str(data.get("model") or ""),
+                                     str(data.get("api_key") or ""))
+        if name == "ai-clear":
+            self.ai.clear()
+            return self.ai.status()
+        if name == "ai-test":
+            return self.ai.test_connection()
+        if name == "ai-preview":
+            messages = data.get("messages")
+            if not isinstance(messages, list) or not messages:
+                raise ai_assistant.AIError("invalid_messages", "请先选择至少一条消息。")
+            cleaned = []
+            for item in messages[:200]:
+                if not isinstance(item, dict):
+                    raise ai_assistant.AIError("invalid_messages", "所选消息格式无效。")
+                cleaned.append({
+                    "index": item.get("index", 0),
+                    "sender": str(item.get("sender") or ""),
+                    "time": str(item.get("time") or ""),
+                    "content": str(item.get("content") or ""),
+                })
+            return self.ai.preview(cleaned, str(data.get("mode") or ""), str(data.get("question") or ""))
+        if name == "ai-confirm":
+            return self.ai.confirm(str(data.get("preview_id") or ""))
+        if name == "ai-cancel-preview":
+            return {"cancelled": self.ai.cancel_preview(str(data.get("preview_id") or ""))}
+        raise ValueError
 
     def reader(self, lib, page):
         if lib not in self.readers:
@@ -270,12 +330,27 @@ class Server(ThreadingHTTPServer):
         info = {k: task[k] for k in ("status", "progress", "stage", "summary", "committed")}
         envelope = task["result"] or {}
         result = envelope.get("result", {})
+        if result.get("output_dir"):
+            candidate = Path(result["output_dir"])
+            if (candidate.is_dir() and not candidate.is_symlink()
+                    and not getattr(candidate, "is_junction", lambda: False)()):
+                self.outputs[task_id] = candidate
+                if task["argv"][0] in ("first-export", "manual-export"):
+                    self.batches[task_id] = candidate
         info.update(ok=envelope.get("ok"), detail=result, output=str(self.outputs.get(task_id, "")))
         if result.get("preview_id") and task["argv"][-1] == "--preview":
             self.plans[task_id] = (task["library"], task["argv"][:-1] +
                                    ["--apply", "--preview-id", result["preview_id"]])
         if task["argv"][0] == "repair" and task["argv"][-1] == "--dry-run" and envelope.get("ok"):
             self.plans[task_id] = (task["library"], task["argv"][:-1] + ["--apply"])
+        if (task["argv"][0] == "manual-export" and "--apply" in task["argv"]
+                and task["status"] in ops.TERMINAL_STATUSES and "--text-file" in task["argv"]):
+            index = task["argv"].index("--text-file")
+            if index + 1 < len(task["argv"]):
+                try:
+                    Path(task["argv"][index + 1]).unlink(missing_ok=True)
+                except OSError:
+                    pass
         info["confirm"] = task_id in self.plans
         return info
 
@@ -291,6 +366,7 @@ class Server(ThreadingHTTPServer):
             raise RuntimeError("任务尚未结束，请等待或取消。")
         if name == "stop":
             self.stopping = True
+            self.ai.clear()
             threading.Thread(target=self.shutdown, daemon=True).start()
             return {}
         if name == "diagnostics":
@@ -324,6 +400,92 @@ class Server(ThreadingHTTPServer):
             task = self.queue.submit(name, ["restore", "--root", out, "--backup", self.sources[data["key"]]])
             self.outputs[task] = out
             return {"id": task}
+        if name == "apply":
+            source_lib, argv = self.plans.pop(data["id"])
+            lib = data.get("library", "")
+            if source_lib and lib != source_lib:
+                raise ValueError
+            task = self.queue.submit(name, argv, library=lib, root=str(self.root))
+            return {"id": task}
+        if name == "first-preview":
+            path = self.sources[data["key"]]
+            if not path.is_dir() or path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                raise ValueError
+            lib = data.get("library") or ""
+            argv = ["first-export", "--root", str(self.root), "--input", str(path),
+                    "--output", str(self.base / "exports")]
+            if lib:
+                if lib not in self.library_dirs:
+                    raise ValueError
+                argv += ["--library", lib]
+            elif data.get("alias"):
+                argv += ["--alias", title({"name": data["alias"]})]
+            for folder in data.get("chats") or []:
+                if not isinstance(folder, str) or not folder or len(folder) > 200:
+                    raise ValueError
+                argv += ["--chat", folder]
+            argv.append("--preview")
+            task = self.queue.submit(name, argv, library=lib, root=str(self.root))
+            return {"id": task}
+        if name == "manual-preview":
+            text = data.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise RuntimeError("请先粘贴要导出的文字。")
+            if len(text) > 100_000:
+                raise RuntimeError("粘贴文字过长，请缩小范围后重试。")
+            chat = title({"name": data.get("chat", "")})
+            staging = managed(self.base, "staging")
+            archive_schema.ensure_private_dir(staging)
+            text_path = managed(staging, "manual") / (secrets.token_hex(8) + ".txt")
+            archive_schema.ensure_private_dir(text_path.parent)
+            text_path.write_text(text, encoding="utf-8")
+            argv = ["manual-export", "--text-file", str(text_path), "--chat", chat,
+                    "--output", str(self.base / "exports"), "--state-dir", str(text_path.parent),
+                    "--preview"]
+            task = self.queue.submit(name, argv, library="", root=str(self.root))
+            return {"id": task}
+        if name == "rebuild-overview":
+            batch = self.batches.get(data["id"])
+            exports_root = managed(self.base, "exports")
+            if (batch is None or not batch.is_dir() or batch.is_symlink()
+                    or getattr(batch, "is_junction", lambda: False)()
+                    or not batch.resolve().is_relative_to(exports_root.resolve())):
+                raise ValueError
+            task = self.queue.submit(name, ["overview", "--dir", str(batch)],
+                                     library="", root=str(self.root))
+            self.outputs[task] = batch
+            return {"id": task}
+        if name == "messages":
+            lib = data["library"]
+            folder = self.library_dirs[lib]
+            chat = data.get("chat", "")
+            if not re.fullmatch("chat_[0-9a-f]{8}", chat):
+                raise ValueError
+            con = archive_schema.open_library_readonly(folder)
+            try:
+                row = con.execute("SELECT * FROM chats WHERE chat_id=?", (chat,)).fetchone()
+                if row is None:
+                    raise ValueError
+                rows = con.execute(
+                    "SELECT id,timestamp,payload FROM messages WHERE chat_id=? ORDER BY timestamp,id LIMIT 1000",
+                    (row["id"],)).fetchall()
+                messages = []
+                for index, item in enumerate(rows, 1):
+                    try:
+                        payload = json.loads(item["payload"])
+                    except (TypeError, ValueError):
+                        payload = {}
+                    messages.append({
+                        "index": index, "id": item["id"],
+                        "time": archive_schema.iso_ts(item["timestamp"]),
+                        "sender": str(payload.get("display_sender") or payload.get("sender") or "未记录"),
+                        "content": str(payload.get("content") or ""),
+                        "type": str(payload.get("type") or ""),
+                    })
+                return {"chat": {"chat_id": row["chat_id"], "name": row["name"]},
+                        "messages": messages, "truncated": len(rows) >= 1000}
+            finally:
+                con.close()
         lib = data["library"]
         folder = self.library_dirs[lib]
         base = ["--root", str(folder.parent), "--library", folder.name]
@@ -347,10 +509,6 @@ class Server(ThreadingHTTPServer):
             if not path.is_dir() or path.is_symlink() or getattr(path, "is_junction", lambda: False)():
                 raise ValueError
             argv = [name, *base, "--input", str(path), "--preview"]
-        elif name == "apply":
-            source_lib, argv = self.plans.pop(data["id"])
-            if lib != source_lib:
-                raise ValueError
         elif name in ("checkup", "verify"):
             argv = [name, *base]
         elif name == "repair":

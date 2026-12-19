@@ -13,6 +13,8 @@
     <button id="new">新建资料库</button>
     <nav>
       <button data-view="home" class="current">会话管理</button>
+      <button data-view="firstuse">首次导出</button>
+      <button data-view="ai">AI 分析</button>
       <button data-page="/search">全文搜索</button>
       <button data-page="/media">语音、视频与附件</button>
       <button data-page="/images">图片浏览</button>
@@ -28,7 +30,10 @@
       <div id="welcome" hidden>
         <h2>保存第一份聊天记录</h2>
         <p>先建一个资料库，再选择包含「聊天记录.json」的文件夹。图片和媒体请保留原目录结构。</p>
-        <button class="primary" id="first">新建资料库</button>
+        <div class="row">
+          <button class="primary" id="welcome-first">首次导出（从已有文件开始）</button>
+          <button id="first">新建资料库</button>
+        </div>
       </div>
       <div id="actions" hidden>
         <div class="row"><input id="filter" type="search" placeholder="查找会话、分类或标签" aria-label="筛选会话">
@@ -36,6 +41,118 @@
         <div id="chats"></div>
       </div>
       <footer>只导入本人或已获授权的可读文件。资料库、备份和导出均为本地明文。此页不连接微信。</footer>
+    </section>
+    <section id="firstuse" hidden>
+      <h1>首次导出</h1>
+      <p class="lead">从已有可读文件开始，或主动粘贴一段文字。此页不读取微信数据库，也不提取密钥、解密受保护数据库或绕过访问控制。</p>
+      <div class="cards">
+        <div class="card">
+          <h2>已有导出文件 <span class="badge ok">已验证</span></h2>
+          <p>选择包含「聊天记录.json」的文件夹（单个会话目录，或包含多个会话子目录的导出根目录）。图片、媒体和验证报告会一并核对。</p>
+          <div class="row">
+            <button class="primary" id="first-pick">选择已有导出文件夹</button>
+            <button id="first-demo">试用合成演示数据</button>
+          </div>
+          <span id="first-source" class="muted"></span>
+          <div id="first-options" hidden>
+            <p id="first-target" class="muted"></p>
+            <label for="first-alias" id="first-alias-label">新资料库名称</label>
+            <input id="first-alias" maxlength="80" value="我的微信记录">
+            <div id="first-chats" class="chat-picker"></div>
+            <button id="first-preview">重新预览</button>
+          </div>
+          <div id="first-preview-panel" class="preview-panel" hidden>
+            <h2>导出预览</h2>
+            <div id="first-preview-body"></div>
+            <div class="row actions">
+              <button class="primary" id="first-confirm">确认导出</button>
+              <button id="first-cancel">取消</button>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>手动粘贴选段 <span class="badge warn">部分记录</span></h2>
+          <p>只导出你主动粘贴的文字。始终标记为「部分记录」：不猜测时间、发言人、媒体和消息标识，不写入资料库，不支持增量合并。</p>
+          <label for="manual-chat">会话名称（仅用于本次导出）</label>
+          <input id="manual-chat" maxlength="80" placeholder="例如：项目群选段">
+          <label for="manual-text">粘贴文字（每行作为一条文本消息）</label>
+          <textarea id="manual-text" rows="5" maxlength="100000" placeholder="粘贴你主动选择的文字…"></textarea>
+          <button id="manual-preview">预览手动选段</button>
+          <div id="manual-preview-panel" class="preview-panel" hidden>
+            <h2>手动选段预览（部分记录）</h2>
+            <div id="manual-preview-body"></div>
+            <div class="row actions">
+              <button class="primary" id="manual-confirm">确认导出</button>
+              <button id="manual-cancel">取消</button>
+            </div>
+          </div>
+        </div>
+        <div class="card muted-card">
+          <h2>未验证来源 <span class="badge">仅说明</span></h2>
+          <ul>
+            <li><b>直接读取本机微信数据库</b>：当前版本未接入，也不会提取密钥、解密受保护数据库或绕过访问控制。</li>
+            <li><b>微信官方备份 / 迁移</b>：官方备份用于恢复到微信，不是可读导出文件；本页不会读取或恢复微信。</li>
+            <li><b>静态 HTML / 全部聊天.html</b>：只能阅读已有文件，不能作为首次导出来源，也不能读取微信。</li>
+          </ul>
+        </div>
+      </div>
+      <footer>导出文件、资料库、备份和批次总览均为本地明文；复制或分享时请带上整个批次目录（含各会话的 images/ 与媒体目录），并自行确认内容范围。</footer>
+    </section>
+    <section id="ai" hidden>
+      <h1>AI 分析 <span class="badge">可选 · 默认关闭</span></h1>
+      <p class="lead">使用你自己的 OpenAI 兼容 Chat Completions 服务分析选中的消息。未配置、断网、限流或超时都不影响导出、归档、阅读、检索和备份。</p>
+      <div class="card">
+        <h2>AI 服务设置</h2>
+        <p id="ai-status" class="muted">未配置（默认关闭）。</p>
+        <label for="ai-url">HTTPS Base URL</label>
+        <input id="ai-url" type="url" placeholder="https://api.example.com/v1" autocomplete="off">
+        <label for="ai-model">模型名</label>
+        <input id="ai-model" maxlength="120" placeholder="例如：your-model" autocomplete="off">
+        <label for="ai-key">API Key（只保留在本机后台进程内存，不写入浏览器存储、日志、导出或备份）</label>
+        <input id="ai-key" type="password" autocomplete="off" placeholder="更换服务地址时必须重新输入">
+        <div class="row">
+          <button id="ai-save">保存配置</button>
+          <button id="ai-test">测试连接</button>
+          <button id="ai-clear">清除配置</button>
+        </div>
+        <p class="muted">测试连接只发送固定示例「请只回复：连接成功」，不包含任何聊天内容；可能产生费用。更换 URL 必须重新输入密钥。</p>
+        <p id="ai-test-result" class="notice"></p>
+      </div>
+      <div class="card">
+        <h2>选择消息并分析</h2>
+        <div class="row">
+          <select id="ai-chat" aria-label="选择会话"></select>
+          <button id="ai-load">读取消息</button>
+        </div>
+        <div id="ai-messages" class="message-list"></div>
+        <div class="row">
+          <label for="ai-mode">分析方式</label>
+          <select id="ai-mode">
+            <option value="summary">总结</option>
+            <option value="todos">提取待办</option>
+            <option value="custom">自定义提问</option>
+          </select>
+        </div>
+        <label for="ai-question">自定义问题（仅自定义提问时使用，最多 500 字）</label>
+        <input id="ai-question" maxlength="500" placeholder="例如：这段讨论有哪些未决问题？">
+        <button id="ai-preview">生成发送预览</button>
+        <div id="ai-preview-panel" class="preview-panel" hidden>
+          <h2>发送前确认</h2>
+          <p id="ai-preview-meta" class="notice"></p>
+          <pre id="ai-preview-text"></pre>
+          <div class="row">
+            <button class="primary" id="ai-confirm">确认发送</button>
+            <button id="ai-cancel">取消预览</button>
+          </div>
+        </div>
+        <div id="ai-result-panel" class="preview-panel" hidden>
+          <h2>分析结果（纯文本，需人工复核）</h2>
+          <p id="ai-result-meta" class="notice"></p>
+          <pre id="ai-result-text"></pre>
+          <div id="ai-result-extra"></div>
+        </div>
+      </div>
+      <footer>AI 分析为可选功能：仅在你确认后向所配置的公网 HTTPS 服务发送所选消息文字；费用与数据留存由服务商决定。离线 HTML 不包含 AI 调用能力。</footer>
     </section>
     <section id="tools" hidden>
       <h1>备份与维护</h1>
@@ -49,9 +166,11 @@
     <section id="result" hidden aria-live="polite">
       <div class="row"><h2 id="stage"></h2><button id="dismiss">关闭</button></div>
       <progress id="progress" max="1"></progress><div id="summary"></div>
+      <div id="resultCards"></div>
       <details><summary>查看详细结果</summary><pre id="detail"></pre></details>
       <button id="apply" class="primary">确认写入</button>
       <button id="cancel">取消任务</button>
+      <button id="rebuild-overview" hidden>只重建总览</button>
       <button id="again">重新执行</button>
       <button id="open">打开文件夹</button>
     </section>

@@ -56,3 +56,43 @@ article,dialog{overflow-wrap:anywhere}
  .bar small{display:none}
  h1{font-size:20px}
 }
+.lead{margin:10px 0 18px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:16px}
+.card{border:1px solid #dfe7e3;border-radius:10px;padding:18px;background:#fbfdfc;min-width:0}
+.card h2{font-size:17px;margin-bottom:8px}
+.card h3{font-size:15px;margin:0 0 8px}
+.card p{margin:6px 0}
+.card label{display:block;margin-top:10px}
+.card input,.card textarea,.card select{width:100%;margin-top:6px}
+.card textarea{resize:vertical;font:inherit;border:1px solid #cbd7d2;border-radius:6px;padding:8px 10px;color:inherit;background:white}
+.card .row{margin-top:10px}
+.card .row label{margin:0;width:auto}
+.card .row select{width:auto;margin:0}
+.muted-card{background:#f7f8f7}
+.muted-card ul{margin:8px 0 0;padding-left:20px}
+.muted-card li{margin:6px 0}
+.badge{display:inline-block;font-size:12px;line-height:1.5;padding:1px 8px;border-radius:999px;background:#e8efec;color:#31544b;vertical-align:middle;font-weight:normal}
+.badge.ok{background:#dff3e8;color:#0c634b}
+.badge.warn{background:#fdf0d8;color:#7a5210}
+.muted{color:#516964;font-size:14px}
+.chat-picker{margin-top:12px;border-top:1px solid #e1e9e5}
+.check-line{display:flex;align-items:flex-start;gap:8px;padding:9px 0;border-bottom:1px solid #e1e9e5;margin:0!important;cursor:pointer}
+.check-line input[type=checkbox]{width:auto;margin:4px 0 0;flex:none}
+.check-line>span{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.check-line small{font-size:12px}
+.preview-panel{margin-top:16px;padding-top:14px;border-top:1px solid #dfe7e3}
+.preview-panel h2{margin-bottom:8px}
+.preview-line{padding:4px 0}
+.actions{margin-top:12px}
+.notice{background:#f2f7f5;border-left:3px solid #087454;padding:8px 10px;border-radius:4px;font-size:14px}
+.message-list{margin-top:12px;max-height:360px;overflow:auto;border-top:1px solid #e1e9e5}
+.message-line span span{font-size:14px;color:#1c322e;overflow-wrap:anywhere}
+.result-card{margin-top:12px;background:white}
+#resultCards{margin-top:12px}
+#ai-preview-text,#ai-result-text{max-height:320px}
+#ai-result-extra p{margin:6px 0;font-size:14px}
+@media(max-width:800px){
+ .cards{grid-template-columns:minmax(0,1fr)}
+ .card{padding:14px}
+ .card .row>*{max-width:100%}
+}

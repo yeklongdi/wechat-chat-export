@@ -475,6 +475,49 @@ def describe_result(result: dict) -> str:
         return f"网页重建完成：{len(chats)} 个会话"
     if operation == "export":
         return "导出完成"
+    if operation == "first-export":
+        if status == "preview":
+            counts = result.get("counts") or {}
+            text = (f"首次导出预览：新增 {int(counts.get('new') or 0)} 条，"
+                    f"重复 {int(counts.get('duplicate') or 0)} 条，"
+                    f"冲突 {int(counts.get('conflict') or 0)} 条")
+            reused = sum(int(chat.get("sources_reused") or 0) for chat in result.get("chats") or [])
+            if reused:
+                text += f"，已导入来源 {reused} 份"
+            missing = 0
+            for chat in result.get("chats") or []:
+                summary = ((chat.get("media") or {}).get("summary") or {}).get("by_kind") or {}
+                for entry in summary.values():
+                    missing += int(entry.get("missing") or 0) + int(entry.get("failed") or 0)
+            if missing:
+                text += f"，缺失/失败媒体 {missing} 项"
+            return text
+        if status == "needs_preview":
+            return "来源、范围或资料库已变化，请重新预览"
+        if status == "cancelled":
+            return "首次导出已取消：提交前取消，未写入资料库"
+        exports = result.get("exports") or []
+        exported = sum(1 for item in exports if item.get("status") == "complete")
+        overview = result.get("overview") or {}
+        if status == "complete":
+            return f"首次导出完成：{exported} 个会话已写入资料库并生成独立文件，批次总览已生成"
+        if status == "partial":
+            return (f"首次导出部分完成：{exported} 个会话文件已生成，"
+                    f"总览状态：{overview.get('status', '未知')}；已写入内容保留")
+        return "首次导出失败"
+    if operation == "manual-export":
+        if status == "preview":
+            return f"手动选段预览：{int(result.get('message_count') or 0)} 条（部分记录，不支持增量）"
+        if status == "needs_preview":
+            return "输入或输出位置已变化，请重新预览"
+        if status == "complete":
+            return f"手动选段已导出：{int(result.get('message_count') or 0)} 条（部分记录，不支持增量）"
+        if status == "partial":
+            return "手动选段已导出，但总览失败；会话文件与验证报告已保留（部分记录）"
+        return "手动选段导出失败"
+    if operation == "overview":
+        return (f"总览已重建：{int(result.get('chat_count') or 0)} 个会话，"
+                f"{int(result.get('message_count') or 0)} 条消息")
     if operation == "stats":
         return "统计已刷新"
     if operation == "list":
@@ -537,6 +580,15 @@ STAGE_LABELS = {
     "media": "归档媒体",
     "retry_media": "补录媒体",
     "rebuild_page": "重建网页",
+    "first_export": "首次导出",
+    "first_export_import": "写入资料库",
+    "first_export_export": "生成独立导出",
+    "first_export_overview": "生成批次总览",
+    "first_export_done": "首次导出完成",
+    "manual_export": "导出手动选段",
+    "manual_export_done": "手动选段导出完成",
+    "overview_rebuild": "重建总览",
+    "overview_rebuild_done": "总览重建完成",
 }
 
 
