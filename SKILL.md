@@ -153,11 +153,10 @@ v3.1.1 可直接用旧版 JSON 重新生成网页，修正通话、名片和位�
 
 ### v5.3 Chrome 管理页与 v5.2 启动器
 
-- Windows x64、Chrome，源码环境使用 Python 3.12 运行 `python -B scripts/web_launcher.py`；便携包双击 `WeChatChatExport.exe`。网页处理已有 JSON 及配套媒体，不连接微信，不加载模型或外部 AI。不要分享带令牌的链接。
+- Windows x64、Chrome。用户要求打开管理页时，在 Skill 根目录用初始化输出的 Python 后台运行 `python -B scripts/web_launcher.py`。网页处理已有 JSON 及配套媒体，不连接微信，不加载模型或外部 AI。不要分享带令牌的链接。
 - 新建或选择资料库 → 选择包含 JSON 的文件夹 → 预览差异 → 确认。支持分类、标签、补录、导出、备份恢复及自检。参见 [网页说明](references/web.md)。
 - `archive_ops.TaskQueue` 串行调度，提交前取消回滚，提交后保留已写数据、可重建网页和索引。非协作式长任务可能需要等当前步骤完成。阅读器和静态网页没有管理写权限。
-- 见 [Windows 构建说明](packaging/README.md)。便携 ZIP 或当前用户安装包二选一。`WeChatChatExport.exe --self-test --self-test-out 报告.json` 只用合成数据。测试构建无正式签名，不自动更新。
-- `tests/test_v53_web.py` 与 `tests/web_chrome.py` 使用合成资料。v5.1 桌面原型不随包分发。本机隔离目录不等同于干净 Windows 虚拟机。
+- `tests/test_v53_web.py` 与 `tests/web_chrome.py` 使用合成资料。
 
 ### 边界与反馈
 
