@@ -2,9 +2,9 @@
 
 示例：
   python tests/benchmark_library.py --messages 100000 --chats 10 --images 0 \
-      --output reports/benchmark-v4.3-100k.json
+      --output references/reports/benchmark-v4.3-100k.json
   python tests/benchmark_library.py --messages 1000000 --chats 10 --images 0 \
-      --skip-extra --output reports/benchmark-v4.3-1m.json
+      --skip-extra --output references/reports/benchmark-v4.3-1m.json
 
 只生成合成数据；不读取真实微信、不访问网络。报告中的数字仅代表本机单次结果。
 """

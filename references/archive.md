@@ -718,14 +718,14 @@ v4.2 把分类/标签作为用户数据保存在 `archive.sqlite3`，新增格�
 
 ```powershell
 & $taskPython -B tests\benchmark_library.py --messages 100000 --chats 10 --images 0 `
-  --output reports\benchmark-v4.3-100k.json
+  --output references\reports\benchmark-v4.3-100k.json
 & $taskPython -B tests\benchmark_library.py --messages 1000000 --chats 10 --images 0 `
-  --skip-extra --output reports\benchmark-v4.3-1m.json
+  --skip-extra --output references\reports\benchmark-v4.3-1m.json
 ```
 
-- 报告位置：`微信聊天导出工具内容/reports/`；汇总与偏差分析见 [benchmark-v4.3.md](../reports/benchmark-v4.3.md)，原始 JSON 为 `benchmark-v4.3-10k.json`、`benchmark-v4.3-100k.json`、`benchmark-v4.3-100k-images-run1.json`、`benchmark-v4.3-100k-images-run2.json`、`benchmark-v4.3-1m.json`。JSON 的 `schema=wechat-chat-export-benchmark/1`，含 `environment`、`scenario`、`metrics`、`status`；`metrics` 记录预览、首次应用、同输入重导、新增 100 条、网页重建、索引重建、搜索 P95/中位数/分页、`checkup`、`stats`、阅读器首页、磁盘占用、峰值内存等。
+- 报告位置：`references/reports/`；汇总与偏差分析见 [benchmark-v4.3.md](reports/benchmark-v4.3.md)，原始 JSON 为 `benchmark-v4.3-10k.json`、`benchmark-v4.3-100k.json`、`benchmark-v4.3-100k-images-run1.json`、`benchmark-v4.3-100k-images-run2.json`、`benchmark-v4.3-1m.json`。JSON 的 `schema=wechat-chat-export-benchmark/1`，含 `environment`、`scenario`、`metrics`、`status`；`metrics` 记录预览、首次应用、同输入重导、新增 100 条、网页重建、索引重建、搜索 P95/中位数/分页、`checkup`、`stats`、阅读器首页、磁盘占用、峰值内存等。
 - **数字口径**：合成数据、单机、单次结果；不含真实微信数据；耗时/内存会随机器、磁盘、杀毒软件、消息内容、图片数量和网页内容变化，不能据此保证所有电脑。浏览器测试（Playwright + 本机 Chrome）为可选，缺少时自动跳过。
-- **当前计划目标（不是实测承诺）**：100k 条预览 ≤25s、首次应用 ≤50s、新增 100 条 ≤25s、网页重建 ≤22s、常见 ≥3 字搜索 P95 ≤200ms、`checkup` ≤20s。1M 条至少完成导入、搜索、分页、体检并记录实测，不设硬门槛。实测摘要：100k 纯文本全部达标（预览 16.15s、首次应用 28.17s、新增 100 条 2.70s、网页重建 9.57s、搜索 P95 66.6ms、`checkup` 6.99s）；100k + 1,000 张图片两次运行分别记录，预览优化后 19.11s，首次应用一次 48.23s 达标、另一次受共享桌面后台负载影响为 115.14s；1M 完成并记录（预览 190.5s、首次应用 307.8s、`checkup` 67.05s、峰值 RSS 2,028MB）。完整数据、两次图片运行差异与限制见 [benchmark-v4.3.md](../reports/benchmark-v4.3.md)。
+- **当前计划目标（不是实测承诺）**：100k 条预览 ≤25s、首次应用 ≤50s、新增 100 条 ≤25s、网页重建 ≤22s、常见 ≥3 字搜索 P95 ≤200ms、`checkup` ≤20s。1M 条至少完成导入、搜索、分页、体检并记录实测，不设硬门槛。实测摘要：100k 纯文本全部达标（预览 16.15s、首次应用 28.17s、新增 100 条 2.70s、网页重建 9.57s、搜索 P95 66.6ms、`checkup` 6.99s）；100k + 1,000 张图片两次运行分别记录，预览优化后 19.11s，首次应用一次 48.23s 达标、另一次受共享桌面后台负载影响为 115.14s；1M 完成并记录（预览 190.5s、首次应用 307.8s、`checkup` 67.05s、峰值 RSS 2,028MB）。完整数据、两次图片运行差异与限制见 [benchmark-v4.3.md](reports/benchmark-v4.3.md)。
 - v4.0 历史合成基线（10k/100k，纯文本、无图片）仅用于对比，不代表 v4.3 优化后的结果；v4.3 的实测以报告为准。
 
 ## v5.0 媒体正式入库
@@ -764,7 +764,7 @@ v4.2 把分类/标签作为用户数据保存在 `archive.sqlite3`，新增格�
 
 ### v5.0 合成基准
 
-脚本：`tests/benchmark_v5_media.py`。合成 1 GiB 与 4.1 GiB 单文件各 3 次，记录预览、入库、网页副本、Python 峰值分配与进程峰值工作集；10 万条消息首次导入后追加 100 条，验证旧媒体不重拷。报告见 [benchmark-v5.0.md](../reports/benchmark-v5.0.md)。数字为合成数据、单机结果，不含真实微信；真实微信媒体编码兼容性未验证。
+脚本：`tests/benchmark_v5_media.py`。合成 1 GiB 与 4.1 GiB 单文件各 3 次，记录预览、入库、网页副本、Python 峰值分配与进程峰值工作集；10 万条消息首次导入后追加 100 条，验证旧媒体不重拷。报告见 [benchmark-v5.0.md](reports/benchmark-v5.0.md)。数字为合成数据、单机结果，不含真实微信；真实微信媒体编码兼容性未验证。
 
 ## 隐私边界
 
@@ -878,7 +878,7 @@ v4.2 把分类/标签作为用户数据保存在 `archive.sqlite3`，新增格�
 没有。v4.3 仍是本地明文，只做加密评估；建议 BitLocker、EFS 或加密容器，内置加密另立 v5.0。详见[安全与加密边界](security.md)。
 
 **性能数字在哪里？**  
-见 `微信聊天导出工具内容/reports/` 下的基准报告；脚本为 `tests/benchmark_library.py`。数字是合成数据、单机、单次结果，不含真实微信；100k 目标与 1M 要求见[v4.3 体检、修复、安全与性能](#v43-体检修复安全与性能)的“性能与基准”。报告未生成时不要编造数字。
+见 `references/reports/` 下的基准报告；脚本为 `tests/benchmark_library.py`。数字是合成数据、单机、单次结果，不含真实微信；100k 目标与 1M 要求见[v4.3 体检、修复、安全与性能](#v43-体检修复安全与性能)的“性能与基准”。报告未生成时不要编造数字。
 
 **做了真实微信端到端验收吗？浏览器测试必须吗？**  
 没有做真实微信端到端验收；合成测试不等于真机结论。浏览器测试（Playwright + 本机 Chrome）为可选，缺少依赖时自动跳过。不要宣称自动常驻、云同步、内置加密或零风险。

@@ -1,6 +1,6 @@
 # 第三方代码来源
 
-本仓库保留了下列 MIT 许可代码。顶层 `LICENSE` 适用于本项目新增部分，原始版权及许可全文分别保存在 `licenses/`。
+本仓库保留了下列 MIT 许可代码。顶层 `LICENSE` 适用于本项目新增部分，原始版权及许可全文分别保存在 `references/licenses/`。
 
 | 本仓库文件 | 来源与版本 | 处理 |
 |---|---|---|
@@ -13,8 +13,8 @@
 
 原始版权声明：
 
-- `wcdb-key-tool`：Copyright (c) 2025 CloudDreamAI / TANGandXUE；见 `licenses/wcdb-key-tool-MIT.txt`。
-- `wechat-decrypt`：Copyright (c) 2026 cocofeng；见 `licenses/wechat-decrypt-MIT.txt`。
+- `wcdb-key-tool`：Copyright (c) 2025 CloudDreamAI / TANGandXUE；见 `references/licenses/wcdb-key-tool-MIT.txt`。
+- `wechat-decrypt`：Copyright (c) 2026 cocofeng；见 `references/licenses/wechat-decrypt-MIT.txt`。
 
 这些来源是实现依据，不构成微信或腾讯对本项目的认可，也不表示它们保证了所有后续客户端版本的兼容性。
 

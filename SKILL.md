@@ -122,7 +122,7 @@ v3.1.1 可直接用旧版 JSON 重新生成网页，修正通话、名片和位�
 - `checkup [--chat 会话 ...] [--deep] [--json] [--details]`：只读，不写文件、不建索引、不占写锁。返回 `status=ok|warning|error`、`summary`、`checks[]`；无 error 退出码 0（可含 warning），有 error 退出码 1。检查项：SQLite 完整性/外键、格式版本、消息摘要/`server_id`、覆盖/缺口、待核对/未确认、缺图/失败图、图片对象（`--deep` 全量 SHA-256）、孤立图片对象、网页状态/图片清单摘要、搜索索引、`runs`/`sources`、孤立文件（页图副本/过期预览/临时文件）、空间/恢复点。默认不输出正文、会话名或路径；`--details` 才在本地输出会话名/相对路径（最多 200 条/项）。
 - `repair [--pages] [--search-index] [--staging] [--dry-run|--apply] [--replace-modified]`：`--dry-run` 与 `--apply` 必须二选一（否则 `invalid_arguments`，退出码 1）；未指定范围默认全部。只修可重建/可证明安全项：重建不健康网页（默认不覆盖手工修改，除非 `--replace-modified`，会先留副本）、重建搜索索引、清理过期预览/临时目录/孤立页图。**不删除**正式消息、图片对象、冲突、恢复点或备份。`--dry-run` 严格只读；`--apply` 走写锁、有数据时建恢复点、写 `runs`；单个动作失败隔离，不产生半批数据，返回 `status=partial`（退出码 0）。
 - 安全：恢复清单严格校验；路径 `safe_path`；已存在对象校验 SHA-256；`verify`/`checkup` 报告孤立对象但不自动删除；阅读器令牌/回环/Host/Origin/CSP/无外部请求。加密边界：仍为本地明文，v4.3 只做评估，不内置加密；建议 BitLocker、EFS 或加密容器；若内置加密另立 v5.0。威胁模型、现有控制与可选方案见[安全与加密边界](references/security.md)。
-- 性能：基准脚本 `tests/benchmark_library.py`；报告位于 `微信聊天导出工具内容/reports/`（见该目录下报告）。数字为合成数据、单机、单次结果，不含真实微信。当前计划目标：100k 预览 ≤25s、首次应用 ≤50s、新增 100 条 ≤25s、网页重建 ≤22s、常见 ≥3 字搜索 P95 ≤200ms、`checkup` ≤20s；1M 至少完成导入/搜索/分页/体检并记录实测，不设硬门槛。以最终报告为准，不要编造或引用未生成的数字。
+- 性能：基准脚本 `tests/benchmark_library.py`；报告位于 `references/reports/`（见该目录下报告）。数字为合成数据、单机、单次结果，不含真实微信。当前计划目标：100k 预览 ≤25s、首次应用 ≤50s、新增 100 条 ≤25s、网页重建 ≤22s、常见 ≥3 字搜索 P95 ≤200ms、`checkup` ≤20s；1M 至少完成导入/搜索/分页/体检并记录实测，不设硬门槛。以最终报告为准，不要编造或引用未生成的数字。
 
 ### v4.3.1 稳定性修复
 
@@ -149,7 +149,7 @@ v3.1.1 可直接用旧版 JSON 重新生成网页，修正通话、名片和位�
 - **补录与修复**：`retry-media --input ... --preview|--apply` 只补缺失/失败/待核对引用或重建缺失语音播放副本，不新增消息、不改会话名；`--rebuild-derivatives` 只重建播放副本；预览编号绑定库 revision、输入摘要、类型、会话与重建标志。`repair --media` 重建缺失语音播放副本、清理孤立网页媒体副本与媒体临时文件，不删除原件；网页缺失由 `repair --pages` 重建。`checkup` 新增 `media_missing_failed`、`media_objects`、`media_orphans` 三项检查（共 16 项）。
 - **备份恢复与校验**：`backup` 清单新增 `media_objects`、`media_object_count`、`message_media_count`，媒体对象复制到 `backup/objects/media/...` 并逐个校验 SHA-256/大小；`restore` 校验后恢复媒体对象，失败不会替换原库；`verify` 校验 `media_objects` 路径/大小/摘要、`message_media` 引用对象、`media_derivatives` 与 `page_media` 副本。`export --media` 另存所选媒体，移动独立导出目录后仍可断网播放兼容样本。
 - **取消语义**：`import` 提交前取消会回滚当前事务，不写入；提交后取消只跳过网页/索引等派生步骤，返回 `status=partial`、`page_status=pending`，已完成的数据保留，可 `rebuild-page` 恢复。`retry-media` 补录使用调用方事务，提交后再刷新网页；媒体写入失败不会留下半条引用。
-- **验收边界**：v5.0 使用合成 WAV/AMR/MP4/AVI/PDF/TXT 验证，未做真实微信媒体端到端验收；真实微信语音/视频编码兼容性未验证。合成基准见 [reports/benchmark-v5.0.md](reports/benchmark-v5.0.md)：1 GiB 与 4.1 GiB 各 3 次，进程峰值工作集约 34–36 MiB；10 万条 + 100 条增量不重拷旧媒体（对象新增 0）。
+- **验收边界**：v5.0 使用合成 WAV/AMR/MP4/AVI/PDF/TXT 验证，未做真实微信媒体端到端验收；真实微信语音/视频编码兼容性未验证。合成基准见 [references/reports/benchmark-v5.0.md](references/reports/benchmark-v5.0.md)：1 GiB 与 4.1 GiB 各 3 次，进程峰值工作集约 34–36 MiB；10 万条 + 100 条增量不重拷旧媒体（对象新增 0）。
 
 ### v5.3 Chrome 管理页与 v5.2 启动器
 

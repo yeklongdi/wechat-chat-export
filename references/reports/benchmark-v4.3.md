@@ -25,19 +25,19 @@
 $py = "$env:LOCALAPPDATA\wechat-chat-export\venv\Scripts\python.exe"
 
 & $py -X utf8 tests/benchmark_library.py --messages 10000 --chats 10 --images 0 `
-  --output reports/benchmark-v4.3-10k.json
+  --output references/reports/benchmark-v4.3-10k.json
 
 & $py -X utf8 tests/benchmark_library.py --messages 100000 --chats 10 --images 0 `
-  --output reports/benchmark-v4.3-100k.json
+  --output references/reports/benchmark-v4.3-100k.json
 
 & $py -X utf8 tests/benchmark_library.py --messages 100000 --chats 10 --images 1000 `
-  --output reports/benchmark-v4.3-100k-images-run1.json
+  --output references/reports/benchmark-v4.3-100k-images-run1.json
 
 & $py -X utf8 tests/benchmark_library.py --messages 100000 --chats 10 --images 1000 `
-  --output reports/benchmark-v4.3-100k-images-run2.json
+  --output references/reports/benchmark-v4.3-100k-images-run2.json
 
 & $py -X utf8 tests/benchmark_library.py --messages 1000000 --chats 10 --images 0 `
-  --skip-extra --output reports/benchmark-v4.3-1m.json
+  --skip-extra --output references/reports/benchmark-v4.3-1m.json
 ```
 
 `--skip-extra` 跳过“新增 100 条”和“全量网页重建”，用于 1M 场景；1M 的网页在首次应用时已生成，但未单独计时重建。
