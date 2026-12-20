@@ -32,6 +32,10 @@ python -B scripts/render_overview.py "$env:USERPROFILE\Documents\WeChat Exports"
 
 ## Chrome 本地管理页
 
+**v6.0.0** 支持从已有 `聊天记录.json` 勾选多个会话，预览后生成只含本批会话的 `全部聊天.html`。也可手动粘贴选段，生成标有「部分记录」的离线文件。网页不直接读取微信或微信备份。
+
+「AI 分析」默认关闭，可选用自己的兼容 API 总结、提取待办或提问。确认发送后，所选文字会交给第三方服务，可能产生费用。该功能已通过模拟测试，尚未验证真实服务兼容性。
+
 已有 `聊天记录.json`？把下面这句话发给 AI 助手：
 
 ```text
@@ -71,7 +75,7 @@ v4.1–v4.3.2 新增：
 
 **升级旧资料库**：格式 1/2 库仍可阅读、搜索、导出和备份，但会修改资料库的写命令（如 `import`、`update`、`rebuild-page`、`category`、`repair`）需先运行 `archive.py migrate`；`migrate --dry-run` 可先看计划。迁移前请先 `backup` 或确认恢复点可用；迁移后旧版 v4.x 程序会以 `format_too_new` 拒绝打开。旧 v4.0 备份/恢复点仍可 `restore`，恢复时自动迁移到格式 3。
 
-详细命令和迁移说明见[本地资料库与增量归档操作指南](references/archive.md)。`python -B scripts/check_env.py --version` 应输出 `5.3.1`。缺 FFmpeg 不影响媒体原件归档。见[合成基准](references/reports/benchmark-v5.0.md)。
+详细命令和迁移说明见[本地资料库与增量归档操作指南](references/archive.md)。`python -B scripts/check_env.py --version` 应输出 `6.0.0`。缺 FFmpeg 不影响媒体原件归档。见[合成基准](references/reports/benchmark-v5.0.md)。
 
 </details>
 

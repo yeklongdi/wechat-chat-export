@@ -1,6 +1,6 @@
 ---
 name: wechat-chat-export
-description: 在 Windows 微信 4.x 本机按群名、好友备注或会话 ID 直接导出聊天记录为 TXT 和 JSON，支持时间范围、全部历史、合并转发展开和可选离线 HTML，也可将已有导出转换为网页；v5.3.1 额外生成一个“全部聊天.html”单页总览，把全部导出会话放在同一网页中查看、搜索和检查，并支持本地资料库增量归档、固定离线网页、只读阅读器、分类标签、图片浏览、统计、体检修复、备份恢复、语音视频附件归档和 Chrome 本机网页管理入口。
+description: Windows 微信聊天记录导出与本地管理。支持 TXT、JSON、离线 HTML、会话总览、跨会话搜索、媒体归档、增量更新与备份恢复。v6.0.0 在 Chrome 中支持已有文件批次导出、手动选段和可选 AI 分析。
 ---
 
 # 微信聊天记录导出
@@ -9,7 +9,7 @@ description: 在 Windows 微信 4.x 本机按群名、好友备注或会话 ID �
 
 ## 版本与自检
 
-当前版本为 `5.3.1`，资料库格式版本 `FORMAT_VERSION=3`。查询版本时在 Skill 根目录执行 `python -B scripts/check_env.py --version`。检查安装时优先使用初始化输出的 Python 执行 `scripts/check_env.py`，区分离线转换、离线归档与直接导出的准备情况：
+当前版本为 `6.0.0`，资料库格式版本 `FORMAT_VERSION=3`。查询版本时在 Skill 根目录执行 `python -B scripts/check_env.py --version`。检查安装时优先使用初始化输出的 Python 执行 `scripts/check_env.py`，区分离线转换、离线归档与直接导出的准备情况：
 
 - `offline_html_ready`：旧 JSON 转网页就绪。
 - `archive_offline_ready`：离线归档所需文件（含 `archive_search.py`、`archive_reader.py`、`archive_taxonomy.py`、`archive_stats.py`、`archive_checkup.py` 等）及 Python SQLite 就绪。
@@ -159,9 +159,10 @@ v3.1.1 可直接用旧版 JSON 重新生成网页，修正通话、名片和位�
 - **取消语义**：`import` 提交前取消会回滚当前事务，不写入；提交后取消只跳过网页/索引等派生步骤，返回 `status=partial`、`page_status=pending`，已完成的数据保留，可 `rebuild-page` 恢复。`retry-media` 补录使用调用方事务，提交后再刷新网页；媒体写入失败不会留下半条引用。
 - **验收边界**：v5.0 使用合成 WAV/AMR/MP4/AVI/PDF/TXT 验证，未做真实微信媒体端到端验收；真实微信语音/视频编码兼容性未验证。合成基准见 [references/reports/benchmark-v5.0.md](references/reports/benchmark-v5.0.md)：1 GiB 与 4.1 GiB 各 3 次，进程峰值工作集约 34–36 MiB；10 万条 + 100 条增量不重拷旧媒体（对象新增 0）。
 
-### v5.3 Chrome 管理页与 v5.2 启动器
+### v6.0 Chrome 管理页
 
-- Windows x64、Chrome。用户要求打开管理页时，在 Skill 根目录用初始化输出的 Python 后台运行 `python -B scripts/web_launcher.py`。网页处理已有 JSON 及配套媒体，不连接微信，不加载模型或外部 AI。不要分享带令牌的链接。
+- Windows x64、Chrome。用户要求打开管理页时，在 Skill 根目录用初始化输出的 Python 后台运行 `python -B scripts/web_launcher.py`。网页处理已有 JSON 和手动选段，不连接微信。不要分享带令牌的链接。
+- 网页「首次导出」按所选会话生成独立批次总览。手动选段仅作部分记录，不入库、不增量。AI 分析默认关闭，用户自行在管理页配置并逐次确认发送。不要在对话中索取密钥或代替用户确认。
 - 新建或选择资料库 → 选择包含 JSON 的文件夹 → 预览差异 → 确认。支持分类、标签、补录、导出、备份恢复及自检。参见 [网页说明](references/web.md)。
 - `archive_ops.TaskQueue` 串行调度，提交前取消回滚，提交后保留已写数据、可重建网页和索引。非协作式长任务可能需要等当前步骤完成。阅读器和静态网页没有管理写权限。
 - `tests/test_v53_web.py` 与 `tests/web_chrome.py` 使用合成资料。
