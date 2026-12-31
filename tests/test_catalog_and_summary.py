@@ -156,9 +156,10 @@ def test_only_confirmed_group_and_safe_report(account, tmp_path, capsys):
     assert target.main(["--db-dir", str(storage), "--output-root", str(out), "--all-history", "--chat", GROUP]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["messages"] == 2 and result["completeness"] == "complete"
-    data = Path(result["json_file"]).read_text(encoding="utf-8")
+    data = Path(result["markdown_file"]).read_text(encoding="utf-8")
     assert "SECRET_BODY" in data and "第二分片" in data and "未选群" not in data
-    assert len(list(out.iterdir())) == 1
+    assert len([p for p in out.iterdir() if p.is_dir()]) == 1
+    assert (out / "全部聊天.html").is_file()
     report = json.loads(Path(result["validation_file"]).read_text(encoding="utf-8"))
     for secret in (PERSON, TITLE, OWNER, GROUP, "SECRET_BODY", "SecretUser", "C:\\", str(tmp_path)):
         assert secret not in json.dumps(report, ensure_ascii=False) and secret not in str(report.values())
@@ -201,9 +202,13 @@ def test_summary_states(tmp_path, state, missing_sender, missing_reference):
     assert report["unresolved_sender_count"] == int(missing_sender)
     assert report["unresolved_reference_count"] == int(missing_reference)
     assert report["media_files_exported"] is False
-    assert report["html_exported"] is False
+    assert report["html_exported"] is True
+    assert report["markdown_exported"] is True
+    assert report["json_exported"] is False
+    assert report["text_exported"] is False
     assert set(report) == {"status", "completeness", "wechat_version", "timezone", "range_start_inclusive",
                            "range_end_exclusive", "message_count", "forwarded_message_count", "forwarded_type_counts",
                            "unresolved_sender_count", "unresolved_reference_count", "media_files_exported",
-                           "media_summary", "text_sha256", "json_sha256", "text_bytes", "json_bytes", "html_exported"}
+                           "media_summary", "text_exported", "json_exported", "markdown_exported", "html_exported",
+                           "markdown_bytes", "markdown_sha256", "html_bytes", "html_sha256"}
 

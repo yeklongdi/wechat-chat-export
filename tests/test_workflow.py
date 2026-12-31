@@ -50,15 +50,25 @@ def test_complete_export_keeps_only_authorized_window(tmp_path, monkeypatch):
     result = target.export(100, 200, tmp_path / 'results')
     assert result['status'] == 'complete'
     assert result['messages'] == 1
-    data = json.loads(Path(result['json_file']).read_text(encoding='utf-8'))
+    assert 'json_file' not in result and 'text_file' not in result
+    md_text = Path(result['markdown_file']).read_text(encoding='utf-8')
+    assert '应导出的完整正文\n保留第二行' in md_text
+    assert '窗口以外' not in md_text and '其他会话资料' not in md_text
+    output = Path(result['markdown_file']).parent
+    assert sorted(path.name for path in output.iterdir()) == ['聊天记录.html', '聊天记录.md', '验证报告.json']
+    assert Path(result['overview_file']).is_file()
+    assert not list(output.rglob('*.db'))
+    # 显式开启 --json / --txt 时仍完整输出结构化数据
+    full = target.export(100, 200, tmp_path / 'results_full', include_json=True, include_txt=True, include_html=False, include_md=False)
+    data = json.loads(Path(full['json_file']).read_text(encoding='utf-8'))
     assert data['messages'][0]['content'] == '应导出的完整正文\n保留第二行'
     assert data['messages'][0]['sender'] == '我'
     assert '窗口以外' not in json.dumps(data, ensure_ascii=False)
     assert '其他会话资料' not in json.dumps(data, ensure_ascii=False)
     assert data['metadata']['keys_saved'] is False
-    output = Path(result['json_file']).parent
-    assert sorted(path.suffix for path in output.iterdir()) == ['.json', '.json', '.txt']
-    assert not list(output.rglob('*.db'))
+    full_output = Path(full['json_file']).parent
+    assert sorted(path.suffix for path in full_output.iterdir()) == ['.json', '.json', '.txt']
+    assert not list(full_output.rglob('*.db'))
 
 
 def test_multiple_accounts_require_explicit_selection(tmp_path, monkeypatch):

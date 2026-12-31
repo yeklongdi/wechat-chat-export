@@ -138,7 +138,8 @@ def group(tmp_path, monkeypatch):
 
 def run_group(group, out, enabled=True):
     storage, _ = group
-    result = target.export(100, 120, out, storage, [GROUP], include_images=enabled)
+    result = target.export(100, 120, out, storage, [GROUP], include_images=enabled,
+                           include_html=False, include_md=False, include_json=True, include_txt=True)
     folder = Path(result["json_file"]).parent
     text = Path(result["text_file"]).read_text(encoding="utf-8")
     data = Path(result["json_file"]).read_text(encoding="utf-8")
@@ -170,7 +171,7 @@ def test_plain_jpg_in_img_directory(tmp_path, monkeypatch):
     })
     put(storage.parent, IDS[1] + ".jpg", JPG)
     result = target.export(100, 120, tmp_path / "out", storage, [GROUP], include_images=True)
-    folder = Path(result["json_file"]).parent
+    folder = Path(result["validation_file"]).parent
     assert result["media_summary"]["images_original_exported"] == 1
     assert next((folder / "images").glob("*.jpg")).read_bytes() == JPG
 

@@ -144,7 +144,7 @@ def test_per_chat_original_lookup_disambiguation_and_unconfirmed_count(tmp_path,
     account = SimpleNamespace(files=paths, database=database, own_username="owner", contact_file=tmp_path / "none",
                               catalog=lambda _: (CONTACTS, [chat], 0))
     monkeypatch.setattr(target, "LocalAccount", lambda _: nullcontext(account))
-    result = target.export(100, 200, tmp_path, chats=[GROUP])
+    result = target.export(100, 200, tmp_path, chats=[GROUP], include_json=True, include_txt=True)
     txt = Path(result["text_file"]).read_text(encoding="utf-8")
     payload = json.loads(Path(result["json_file"]).read_text(encoding="utf-8"))
     original, first, second, ambiguous, missing, own = payload["messages"]

@@ -10,7 +10,7 @@ from export_paths import resource_file
 
 VERSION = "6.0.0"
 ROOT = Path(__file__).resolve().parent
-VIEWER = ("render_html.py", "render_overview.py", "viewer.html", "overview.html",
+VIEWER = ("render_html.py", "render_markdown.py", "render_overview.py", "viewer.html", "overview.html",
           "export_paths.py", "message_display.py")
 EXPORT = ("export_wechat.py", "chat_catalog.py", "image_export.py", "vendor/message.py",
           "vendor/appmsg.py", "vendor/crypto_backend.py", "vendor/wal_snapshot.py",

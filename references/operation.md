@@ -53,16 +53,34 @@ git pull --ff-only origin main
 
 先验证参数，再读取任何本地微信内容。`--end` 不能单独使用，也不能与 `--minutes` 混用。
 
+## 默认导出格式（Markdown + 离线 HTML）
+
+单次导出默认生成三份实用文件（外加导出根目录总览 `全部聊天.html`），**默认不输出大体积 `聊天记录.json` 和 `聊天记录.txt`**：
+
+- `聊天记录.md`：精简对话流 Markdown（按 `## YYYY-MM-DD` 分节，`**HH:MM 发送人**：正文`，引用用 `> ` 缩进，合并转发保留原始日期），适合分享、笔记归档以及发给 AI 讨论（大幅减少上下文 Token 消耗）。
+- `聊天记录.html` + 根目录 `全部聊天.html`：离线交互网页查看器与多会话总览。
+- `验证报告.json`：仅约 500 字节的脱敏核验摘要（不含任何正文、姓名或绝对路径），供回读核验与总览页「导出检查」使用。
+
+格式开关（均与 `--list-chats` 互斥）：
+- `--no-md` / `--no-html`：按需关闭 Markdown 或 HTML（及总览页）输出。
+- `--json`：按需额外输出 `聊天记录.json`（当后续需要导入 `archive.py` 本地资料库或 Chrome 管理页时使用）。
+- `--txt`：按需额外输出 `聊天记录.txt`。
+
+```powershell
+# 默认导出：生成 聊天记录.md + 聊天记录.html + 全部聊天.html + 验证报告.json
+& $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60
+& $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60 --include-images
+# 需要后续归档入库时，额外带上 --json
+& $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60 --json
+# 把已有旧 JSON 离线转换为精简 Markdown（不读取微信）
+python -B scripts/render_markdown.py 'D:\导出\项目讨论群'
+```
+
 ## 离线 HTML 查看器
 
 v3.1.1 可直接将旧版 JSON 中的通话、名片和位置消息转成可读摘要。通话优先显示微信原有的时长或接听状态，无法解析时显示“[通话记录]”。在消息类型中选择“通话”即可筛选。没有录音，也不会从内部编号猜测语音或视频类型。旧网页请用原 JSON 重新生成，建议用 `--output` 指定新文件名。原 JSON 和 TXT 仍保留原内容，分享前请检查隐私信息。
 
-导出时传 `--html`，每个会话在原私有目录内多生成一份 `聊天记录.html`，命令返回对应的 `html_file`；同时在 `--output-root` 生成或更新一个 `全部聊天.html` 总览，所有会话都在同一个网页中查看和检查（命令顶层返回 `overview_file`）。省略 `--html` 时仍只生成原来的三份文件。可同时请求普通图片，和 `--list-chats` 同用会在读取前退出，退出码为 2。
-
-```powershell
-& $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60 --html
-& $taskPython -B $taskExporter --chat '项目讨论群' --minutes 60 --include-images --html
-```
+实时导出默认启用 HTML（无需再手动传 `--html`，保留 `--html` 兼容；不需要网页时传 `--no-html`），每个会话在私有目录内生成 `聊天记录.html`，命令返回对应的 `html_file`；同时在 `--output-root` 生成或更新 `全部聊天.html` 总览（命令顶层返回 `overview_file`）。可同时请求普通图片，格式参数与 `--list-chats` 同用会在读取前退出，退出码为 2。
 
 ### 全部聊天单页总览（v5.3.1）
 

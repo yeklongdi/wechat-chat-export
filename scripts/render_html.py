@@ -414,6 +414,31 @@ def _write(json_path: Path, output_path: Path | None, overwrite: bool) -> tuple[
     return target, len(data["messages"]), document
 
 
+def write_html_from_data(data: dict, output_path: Path, *, overwrite: bool = False) -> Path:
+    """直接从内存中的导出数据生成离线查看器，无需先写 JSON。"""
+    target = Path(output_path)
+    if target.drive.startswith("\\\\"):
+        raise ValueError("仅支持本地文件")
+    if target.exists() and not overwrite:
+        raise FileExistsError(target)
+    if target.is_symlink():
+        raise ValueError("不可写入符号链接")
+    document = render_html_document(data, base_dir=target.parent).encode("utf-8")
+    if overwrite:
+        stream = NamedTemporaryFile(dir=target.parent, delete=False)
+        temp = Path(stream.name)
+        try:
+            with stream:
+                stream.write(document)
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+    else:
+        with target.open("xb") as stream:
+            stream.write(document)
+    return target
+
+
 def write_html_export(json_path: Path, output_path: Path | None = None, *, overwrite: bool = False) -> Path:
     """从 JSON 或导出目录生成查看器，默认拒绝覆盖已有文件。"""
     return _write(json_path, output_path, overwrite)[0]
