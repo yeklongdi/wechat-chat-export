@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 
 import image_export
 import render_html
+import render_markdown
 import render_overview
 from message_display import readable
 from check_env import VERSION
@@ -517,19 +518,7 @@ def completeness(count, references, senders, media):
     return "complete"
 
 
-def write_exports(folder: Path, metadata: dict, messages: list[dict], *, image_account=None,
-                  images_requested: bool | None = None) -> tuple[Path, Path]:
-    with export_stage("output_write", "output_permission_failed", "无法创建私有导出目录",
-                      "检查目标目录写入权限及 Windows 访问控制设置"):
-        private_output_folder(folder)
-    if image_account is not None:
-        image_export.archive_images(image_account, metadata["chat_username"], messages, folder, private_output_folder)
-    json_path = folder / "聊天记录.json"
-    txt_path = folder / "聊天记录.txt"
-    requested = image_account is not None if images_requested is None else images_requested
-    metadata = {**metadata, "unresolved_reference_count": unresolved_reference_count(messages),
-                "media_summary": media_summary(messages, requested)}
-    json_path.write_text(json.dumps({"metadata": metadata, "messages": messages}, ensure_ascii=False, indent=2), encoding="utf-8")
+def _render_txt_document(metadata: dict, messages: list[dict]) -> str:
     range_text = (f"{metadata['range_start_inclusive']} 至 {metadata['range_end_exclusive']}（结束时刻不含）"
                   if (metadata.get("range_start_inclusive") or metadata.get("range_end_exclusive"))
                   else "未记录（不推测时间）")
@@ -554,8 +543,53 @@ def write_exports(folder: Path, metadata: dict, messages: list[dict], *, image_a
             lines.extend([_entry_text(entry), ""])
     if not messages:
         lines.append("本机数据库中未找到此时间范围的所选会话消息。")
-    txt_path.write_text("\n".join(lines), encoding="utf-8")
+    return "\n".join(lines)
+
+
+def _prepare_export_data(folder: Path, metadata: dict, messages: list[dict], *, image_account=None,
+                         images_requested: bool | None = None) -> dict:
+    with export_stage("output_write", "output_permission_failed", "无法创建私有导出目录",
+                      "检查目标目录写入权限及 Windows 访问控制设置"):
+        private_output_folder(folder)
+    if image_account is not None:
+        image_export.archive_images(image_account, metadata["chat_username"], messages, folder, private_output_folder)
+    requested = image_account is not None if images_requested is None else images_requested
+    enriched = {**metadata, "unresolved_reference_count": unresolved_reference_count(messages),
+                "media_summary": media_summary(messages, requested)}
+    return {"metadata": enriched, "messages": messages}
+
+
+def write_exports(folder: Path, metadata: dict, messages: list[dict], *, image_account=None,
+                  images_requested: bool | None = None) -> tuple[Path, Path]:
+    data = _prepare_export_data(folder, metadata, messages, image_account=image_account,
+                                images_requested=images_requested)
+    json_path = folder / "聊天记录.json"
+    txt_path = folder / "聊天记录.txt"
+    json_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    txt_path.write_text(_render_txt_document(data["metadata"], data["messages"]), encoding="utf-8")
     return txt_path, json_path
+
+
+def write_selected_exports(folder: Path, metadata: dict, messages: list[dict], *, image_account=None,
+                           images_requested: bool | None = None, include_html: bool = True,
+                           include_md: bool = True, include_json: bool = False,
+                           include_txt: bool = False) -> tuple[dict, dict[str, Path | None]]:
+    data = _prepare_export_data(folder, metadata, messages, image_account=image_account,
+                                images_requested=images_requested)
+    paths: dict[str, Path | None] = {"txt": None, "json": None, "md": None, "html": None}
+    if include_json:
+        json_path = folder / "聊天记录.json"
+        json_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        paths["json"] = json_path
+    if include_txt:
+        txt_path = folder / "聊天记录.txt"
+        txt_path.write_text(_render_txt_document(data["metadata"], data["messages"]), encoding="utf-8")
+        paths["txt"] = txt_path
+    if include_md:
+        paths["md"] = render_markdown.write_markdown_from_data(data, folder / "聊天记录.md")
+    if include_html:
+        paths["html"] = render_html.write_html_from_data(data, folder / "聊天记录.html")
+    return data, paths
 
 
 def _report_time(value):
@@ -565,10 +599,18 @@ def _report_time(value):
         return ""
 
 
-def validate_exports(txt_path: Path, json_path: Path, html_path: Path | None = None) -> dict:
+def validate_exports(txt_path: Path | None, json_path: Path | None, html_path: Path | None = None,
+                     md_path: Path | None = None, data: dict | None = None) -> dict:
     """从最终文件回读核对正文、引用、计数，并记录文件摘要。"""
-    data = json.loads(json_path.read_text(encoding="utf-8"))
-    text = txt_path.read_text(encoding="utf-8")
+    anchor = next((p for p in (txt_path, json_path, md_path, html_path) if p is not None), None)
+    if anchor is None:
+        raise ValueError("缺少可验证的导出文件")
+    folder = anchor.parent
+    if json_path is not None:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+    elif data is None:
+        raise ValueError("缺少可供核验的聊天数据")
+    text = txt_path.read_text(encoding="utf-8") if txt_path is not None else None
     messages = data["messages"]
     metadata = data["metadata"]
     requested = metadata.get("media_summary", {}).get("images_requested") is True
@@ -579,7 +621,7 @@ def validate_exports(txt_path: Path, json_path: Path, html_path: Path | None = N
     cursor = 0
     for item in messages:
         if requested and image_export.is_image_message(item):
-            image_export.validate_image(txt_path.parent, item, verified)
+            image_export.validate_image(folder, item, verified)
         elif "image_export" in item:
             raise ValueError("发现范围外的图片记录")
         if "forwarded_messages" in item:
@@ -605,12 +647,13 @@ def validate_exports(txt_path: Path, json_path: Path, html_path: Path | None = N
                     labels.add(f"{expected}（身份未确认）")
                 if ref["display_sender"] not in labels:
                     raise ValueError("JSON 引用来源与显示名不一致")
-            # 顺序匹配整条消息，避免同一段文字出现在别处时掩盖缺失或错配。
-            block = _entry_text(entry) + "\n"
-            start = text.find(block, cursor)
-            if start < 0:
-                raise ValueError("TXT 缺少某条完整正文、引用来源或引用正文")
-            cursor = start + len(block)
+            if text is not None:
+                # 顺序匹配整条消息，避免同一段文字出现在别处时掩盖缺失或错配。
+                block = _entry_text(entry) + "\n"
+                start = text.find(block, cursor)
+                if start < 0:
+                    raise ValueError("TXT 缺少某条完整正文、引用来源或引用正文")
+                cursor = start + len(block)
     if len(expanded) != data["metadata"].get("forwarded_message_count", len(expanded)):
         raise ValueError("展开总条数与元数据不一致")
     unresolved = unresolved_reference_count(messages)
@@ -637,22 +680,36 @@ def validate_exports(txt_path: Path, json_path: Path, html_path: Path | None = N
         "unresolved_reference_count": unresolved,
         "forwarded_message_count": len(expanded),
         "forwarded_type_counts": dict(counts),
-        "text_sha256": hashlib.sha256(txt_path.read_bytes()).hexdigest(),
-        "json_sha256": hashlib.sha256(json_path.read_bytes()).hexdigest(),
-        "text_bytes": txt_path.stat().st_size, "json_bytes": json_path.stat().st_size,
         "media_files_exported": bool(verified), "media_summary": media,
+        "text_exported": txt_path is not None,
+        "json_exported": json_path is not None,
+        "markdown_exported": md_path is not None,
         "html_exported": html_path is not None,
     }
+    if txt_path is not None:
+        report.update(text_sha256=hashlib.sha256(txt_path.read_bytes()).hexdigest(),
+                      text_bytes=txt_path.stat().st_size)
+    if json_path is not None:
+        report.update(json_sha256=hashlib.sha256(json_path.read_bytes()).hexdigest(),
+                      json_bytes=json_path.stat().st_size)
+    if md_path is not None:
+        try:
+            md_doc = md_path.read_bytes()
+        except OSError as exc:
+            raise ValueError("Markdown 文件缺失或无法读取") from exc
+        if not md_doc or md_doc != render_markdown.render_markdown_document(data, base_dir=md_path.parent).encode("utf-8"):
+            raise ValueError("Markdown 文件为空或与导出内容不一致")
+        report.update(markdown_bytes=len(md_doc), markdown_sha256=hashlib.sha256(md_doc).hexdigest())
     if html_path is not None:
         try:
             document = html_path.read_bytes()
         except OSError as exc:
             raise ValueError("HTML 文件缺失或无法读取") from exc
-        # 按同一份 JSON 重建并逐字节比对，连同 CSP、完整负载和查看器脚本一起核验。
+        # 按同一份数据重建并逐字节比对，连同 CSP、完整负载和查看器脚本一起核验。
         if not document or document != render_html.render_html_document(data, base_dir=html_path.parent).encode("utf-8"):
             raise ValueError("HTML 文件为空或与导出内容不一致")
         report.update(html_bytes=len(document), html_sha256=hashlib.sha256(document).hexdigest())
-    (txt_path.parent / "验证报告.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (folder / "验证报告.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
 
 
@@ -818,7 +875,8 @@ def deduplicate_messages(output: list[dict]) -> list[dict]:
 
 def save_chat(chat: dict, output: list[dict], shard_report: list[dict], since: int,
               until: int, output_root: Path, contacts_available: bool, *, image_account=None,
-              wechat_version=None, include_html: bool = False) -> dict:
+              wechat_version=None, include_html: bool = True, include_md: bool = True,
+              include_json: bool = False, include_txt: bool = False) -> dict:
     unique = deduplicate_messages(output)
     disambiguate_senders(unique)
     metadata = {
@@ -847,14 +905,21 @@ def save_chat(chat: dict, output: list[dict], shard_report: list[dict], since: i
     label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", chat["name"])[:80].strip(" .") or "会话"
     folder = output_root / (label + "_" + stamp + "_" + uuid.uuid4().hex[:6])
     with export_stage("output_write", "write_failed", "聊天文件写入失败", "检查目录权限及可用空间"):
-        txt_path, json_path = write_exports(folder, metadata, unique, image_account=image_account)
-        html_path = render_html.write_html_export(json_path) if include_html else None
+        data, paths = write_selected_exports(
+            folder, metadata, unique, image_account=image_account,
+            include_html=include_html, include_md=include_md,
+            include_json=include_json, include_txt=include_txt,
+        )
     with export_stage("output_validate", "validation_failed", "导出文件回读核验失败", "不要将本次文件作为完整结果交付"):
-        report = validate_exports(txt_path, json_path, html_path)
+        report = validate_exports(paths["txt"], paths["json"], paths["html"], paths["md"], data)
     return {**report, "status": "complete", "chat": chat["name"], "chat_username": chat["username"],
             "messages": len(unique), "expanded_messages": len(expanded), "range_start": metadata["range_start_inclusive"],
-            **({"html_file": str(html_path)} if html_path is not None else {}),
-            "text_file": str(txt_path), "json_file": str(json_path), "validation_file": str(folder / "验证报告.json")}
+            "output_dir": str(folder),
+            **({"markdown_file": str(paths["md"])} if paths["md"] is not None else {}),
+            **({"html_file": str(paths["html"])} if paths["html"] is not None else {}),
+            **({"text_file": str(paths["txt"])} if paths["txt"] is not None else {}),
+            **({"json_file": str(paths["json"])} if paths["json"] is not None else {}),
+            "validation_file": str(folder / "验证报告.json")}
 
 
 def _lookup_originals(con: sqlite3.Connection, username: str, ids: set[str], originals: dict) -> None:
@@ -935,14 +1000,22 @@ def _read_messages(account: LocalAccount, selected: list[dict], contacts: dict, 
 
 def export(since: int, until: int, output_root: Path, db_dir: Path | None = None,
            chats: list[str] | None = None, list_only: bool = False, search: str = "",
-           include_images: bool = False, wechat_version=None, include_html: bool = False) -> dict:
+           include_images: bool = False, wechat_version=None, include_html: bool | None = None,
+           include_md: bool | None = None, include_json: bool = False,
+           include_txt: bool = False) -> dict:
     selectors = chats if chats is not None else [TARGET]
     if not selectors or any(not selector.strip() for selector in selectors):
         raise ValueError("会话名称或 ID 不能为空")
     if include_images and list_only:
         raise ValueError("列出会话不能同时归档图片")
-    if include_html and list_only:
+    if include_html is True and list_only:
         raise ValueError(HTML_LIST_CONFLICT)
+    if (include_md is True or include_json or include_txt) and list_only:
+        raise ValueError(FORMAT_LIST_CONFLICT)
+    use_html = True if include_html is None else include_html
+    use_md = True if include_md is None else include_md
+    if not list_only and not (use_html or use_md or include_json or include_txt):
+        raise ValueError("至少需要启用一种导出格式（HTML、Markdown、JSON 或 TXT）")
     reader = LocalAccount(db_dir)
     if include_images:
         reader.include_images = True
@@ -962,9 +1035,10 @@ def export(since: int, until: int, output_root: Path, db_dir: Path | None = None
             output, reports = _read_messages(account, selected, contacts, since, until, include_images)
         results = [save_chat(chat, output[chat["username"]], reports[chat["username"]], since, until,
                              output_root, account.contact_file.is_file(), image_account=account if include_images else None,
-                             wechat_version=wechat_version, include_html=include_html) for chat in selected]
+                             wechat_version=wechat_version, include_html=use_html, include_md=use_md,
+                             include_json=include_json, include_txt=include_txt) for chat in selected]
     overview_file = None
-    if include_html:
+    if use_html:
         with export_stage("output_write", "overview_failed", "统一总览网页写入失败",
                           "关闭占用 全部聊天.html 的窗口后重试，或运行 render_overview.py 重建"):
             overview_file = render_overview.build_overview(output_root)["overview_file"]
@@ -996,6 +1070,7 @@ def parse_datetime(value: str) -> datetime:
 
 IMAGE_LIST_CONFLICT = "--include-images 与 --list-chats 互斥"
 HTML_LIST_CONFLICT = "--html 与 --list-chats 互斥"
+FORMAT_LIST_CONFLICT = "导出格式参数与 --list-chats 互斥"
 
 
 class _CLIParser(argparse.ArgumentParser):
@@ -1005,6 +1080,8 @@ class _CLIParser(argparse.ArgumentParser):
             raise ExportError("arg_validate", "invalid_arguments", IMAGE_LIST_CONFLICT, "确认会话 ID 后再归档图片")
         if message == HTML_LIST_CONFLICT:
             raise ExportError("arg_validate", "invalid_arguments", HTML_LIST_CONFLICT, "确认会话 ID 后再导出网页")
+        if message == FORMAT_LIST_CONFLICT:
+            raise ExportError("arg_validate", "invalid_arguments", FORMAT_LIST_CONFLICT, "确认会话 ID 后再指定导出格式")
         raise ExportError("arg_validate", "invalid_arguments", "参数无效或冲突", "请用 --help 核对会话参数和时间范围")
 
 
@@ -1022,12 +1099,32 @@ def parse_args(argv=None, *, structured=False):
     parser.add_argument("--output-root", type=Path, default=Path.home() / "Documents" / "WeChat Exports")
     parser.add_argument("--db-dir", type=Path, help="明确指定本人账号的 db_storage 目录")
     parser.add_argument("--include-images", action="store_true", help="试做普通图片归档，优先原图，缩略图兜底")
-    parser.add_argument("--html", action="store_true", help="同时生成离线查看器 聊天记录.html")
+    html_group = parser.add_mutually_exclusive_group()
+    html_group.add_argument("--html", dest="html", action="store_const", const=True, default=None,
+                            help="生成离线查看器 聊天记录.html 与总览 全部聊天.html（默认开启）")
+    html_group.add_argument("--no-html", dest="html", action="store_const", const=False,
+                            help="不生成 聊天记录.html 与总览 全部聊天.html")
+    md_group = parser.add_mutually_exclusive_group()
+    md_group.add_argument("--md", dest="md", action="store_const", const=True, default=None,
+                          help="生成精简对话流 聊天记录.md（默认开启）")
+    md_group.add_argument("--no-md", dest="md", action="store_const", const=False,
+                          help="不生成 聊天记录.md")
+    parser.add_argument("--json", dest="json", action="store_true",
+                        help="额外生成结构化 聊天记录.json（默认关闭，需导入本地资料库时开启）")
+    parser.add_argument("--txt", dest="txt", action="store_true",
+                        help="额外生成纯文本 聊天记录.txt（默认关闭）")
     args = parser.parse_args(argv)
-    if args.list_chats is not None and args.html:
+    if args.list_chats is not None and args.html is True:
         parser.error(HTML_LIST_CONFLICT)
+    if args.list_chats is not None and (args.html is False or args.md is not None or args.json or args.txt):
+        parser.error(FORMAT_LIST_CONFLICT)
     if args.list_chats is not None and args.include_images:
         parser.error(IMAGE_LIST_CONFLICT)
+    if args.list_chats is None:
+        args.html = True if args.html is None else args.html
+        args.md = True if args.md is None else args.md
+        if not (args.html or args.md or args.json or args.txt):
+            parser.error("至少需要启用一种导出格式")
     if args.minutes is not None and args.minutes <= 0:
         parser.error("--minutes 必须是正整数")
     if args.end is not None and args.start is None:
@@ -1053,7 +1150,7 @@ def main(argv=None) -> int:
             output_root = args.output_root.expanduser().resolve()
         export(since, until, output_root, args.db_dir,
                args.chat, args.list_chats is not None, args.list_chats or "", args.include_images,
-               detect_wechat_version(), args.html)
+               detect_wechat_version(), args.html, args.md, args.json, args.txt)
     except ChatSelectionError as exc:
         print(json.dumps({"status": "needs_selection", "stage": "chat_select", "error_code": "chat_selection_required",
                           "reason": str(exc), "query": exc.selector, "candidates": exc.candidates,
@@ -1067,7 +1164,7 @@ def main(argv=None) -> int:
         if isinstance(error, AccountSelectionError):
             result.update(status="needs_account_selection", candidates=error.candidates)
         print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
-        if error.stage == "arg_validate" and error.reason in (IMAGE_LIST_CONFLICT, HTML_LIST_CONFLICT):
+        if error.stage == "arg_validate" and error.reason in (IMAGE_LIST_CONFLICT, HTML_LIST_CONFLICT, FORMAT_LIST_CONFLICT):
             return 2
         return 2 if isinstance(error, AccountSelectionError) else 1
     return 0

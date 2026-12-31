@@ -187,13 +187,16 @@ def test_export_html_and_private_report(tmp_path, monkeypatch, capsys, enabled):
     storage, _ = synthetic_account(tmp_path, monkeypatch, {
         "message/message_0.db": shard({GROUP: rows}, (OWNER, PERSON))})
     args = ["--db-dir", str(storage), "--chat", GROUP, "--all-history", "--output-root", str(tmp_path / TITLE)]
-    assert exporter.main(args + (["--html"] if enabled else [])) == 0
+    assert exporter.main(args + ([] if enabled else ["--no-html"])) == 0
     result = json.loads(capsys.readouterr().out)
     report = json.loads(Path(result["validation_file"]).read_bytes())
     assert report["html_exported"] is result["html_exported"] is enabled
+    assert report["markdown_exported"] is result["markdown_exported"] is True
+    assert report["json_exported"] is False and "json_file" not in result
+    assert report["text_exported"] is False and "text_file" not in result
     assert all(secret not in str(report) and secret not in json.dumps(report, ensure_ascii=False)
                for secret in (GROUP, PERSON, OWNER, TITLE, "SECRET_BODY", "SecretUser", str(tmp_path), "C:\\"))
-    path = Path(result["json_file"]).with_suffix(".html")
+    path = Path(result["validation_file"]).with_name("聊天记录.html")
     overview = tmp_path / TITLE / "全部聊天.html"
     if not enabled:
         assert not path.exists() and "html_file" not in result
@@ -227,7 +230,8 @@ def test_export_with_images(group, tmp_path, capsys):
 
 def test_validate_empty_chat_and_corruption(tmp_path):
     result = exporter.save_chat(dict(name=TITLE, username=GROUP, type="group"),
-                                [], [], 0, 100, tmp_path, False, include_html=True)
+                                [], [], 0, 100, tmp_path, False, include_html=True,
+                                include_json=True, include_txt=True)
     path = Path(result["html_file"])
     doc = path.read_text(encoding="utf-8")
     assert payload(doc) == [] and "该会话暂无消息" in doc
@@ -253,7 +257,8 @@ def reserved_names():
 
 def test_reserved_names_and_references(tmp_path):
     result = exporter.save_chat(dict(name=TITLE, username=GROUP, type="group"), reserved_names(),
-                                [], 0, 100, tmp_path, True, include_html=True)
+                                [], 0, 100, tmp_path, True, include_html=True,
+                                include_json=True, include_txt=True)
     items = json.loads(Path(result["json_file"]).read_bytes())["messages"]
     assert [r["sender_role"] for r in items[:4]] == ["self", "contact", "contact", "system"]
     assert [r["display_sender"] for r in items[:4]] == ["我", "我 (a)", "系统 (b)", "系统"]
@@ -305,12 +310,18 @@ def test_structured_new_and_legacy(tmp_path, code, raw, expected):
                                        sender_username="owner", message_content=raw), "owner", "fixture")
     assert msg["content"] == expected
     result = exporter.save_chat(dict(name=TITLE, username=GROUP, type="group"), [msg], [], 0, 10,
-                                tmp_path, True, include_html=True)
-    for key in ("text_file", "json_file", "html_file"):
+                                tmp_path, True, include_html=True, include_json=True, include_txt=True)
+    for key in ("text_file", "json_file", "html_file", "markdown_file"):
         output = Path(result[key]).read_text(encoding="utf-8")
         assert "PRIVATE_SENTINEL" not in output
         if key == "html_file":
             assert payload(output)[0]["content"] == expected
+        elif key == "markdown_file":
+            import render_markdown as md_viewer
+            expected_md = (md_viewer._escape_md_single_line(expected)
+                           if msg.get("sender_role") == "system"
+                           else md_viewer._escape_md_text(expected))
+            assert expected_md in output
         else:
             assert expected in output
     old = data(dict(local_type=str(code), type=msg["type"], content=raw))

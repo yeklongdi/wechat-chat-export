@@ -142,7 +142,8 @@ def account(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="完整实时入口针对 Windows")
 def test_direct_group_and_friend_export_with_independent_sender_maps(account):
-    result = target.export(100, 200, account.output, chats=["项目讨论群", "朋友备注"])
+    result = target.export(100, 200, account.output, chats=["项目讨论群", "朋友备注"],
+                           include_json=True, include_txt=True)
     assert result["status"] == "complete" and result["chat_count"] == 2
     assert result["messages"] == 4
     group, friend = [json.loads(Path(item["json_file"]).read_text(encoding="utf-8")) for item in result["exports"]]

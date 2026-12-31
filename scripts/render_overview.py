@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import hashlib
+import html as html_lib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
@@ -146,6 +148,122 @@ def _load_chat(root: Path, folder: Path) -> dict:
     }
 
 
+def _require_str_field(obj: dict, key: str, *, default: str | None = None) -> None:
+    if key not in obj or obj[key] is None:
+        if default is not None:
+            obj[key] = default
+        return
+    if not isinstance(obj[key], str):
+        raise ValueError(f"消息字段 {key} 必须为字符串")
+
+
+def _sanitize_html_row(row: dict, folder: Path, prefix: str) -> dict:
+    """复核从单会话 HTML 提取的消息字段类型与资源路径，拒绝畸形记录并加上目录前缀。"""
+    viewer._object(row)
+    cleaned = dict(row)
+    _require_str_field(cleaned, "time", default="")
+    for key in ("kind", "type", "sender", "display_sender", "content", "server_id",
+                "description", "source", "url"):
+        _require_str_field(cleaned, key)
+    if "mine" in cleaned and not isinstance(cleaned["mine"], bool):
+        raise ValueError("消息字段 mine 必须为布尔值")
+    if "reference" in cleaned and cleaned["reference"] is not None:
+        ref = viewer._object(cleaned["reference"])
+        for key in ("display_sender", "sender", "content", "svrid"):
+            _require_str_field(ref, key)
+    if "forwarded_messages" in cleaned and cleaned["forwarded_messages"] is not None:
+        forwarded = viewer._messages(cleaned["forwarded_messages"])
+        for entry in forwarded:
+            viewer._object(entry)
+            _require_str_field(entry, "time")
+            for key in ("type", "sender", "display_sender", "content"):
+                _require_str_field(entry, key)
+    rel = cleaned.get("relative_path")
+    if rel is not None:
+        if isinstance(rel, str) and viewer._available(rel, folder):
+            cleaned["relative_path"] = prefix + "/" + rel
+        else:
+            cleaned.pop("relative_path", None)
+            if cleaned.get("kind") == "image":
+                cleaned["content"] = "[图片(本地缺失)]"
+                cleaned["archive_missing"] = True
+    if "media" in cleaned and cleaned["media"] is not None:
+        raw_media = cleaned["media"]
+        if not isinstance(raw_media, list):
+            raise ValueError("消息字段 media 必须为列表")
+        safe_media = []
+        for entry in raw_media:
+            if not isinstance(entry, dict):
+                raise ValueError("媒体条目格式错误")
+            item = dict(entry)
+            for key in ("download_path", "playback_path"):
+                val = item.get(key)
+                if val:
+                    if isinstance(val, str) and viewer._media_available(val, folder):
+                        item[key] = prefix + "/" + val
+                    else:
+                        item[key] = ""
+            safe_media.append(item)
+        cleaned["media"] = safe_media
+    return cleaned
+
+
+def _load_chat_from_html(root: Path, folder: Path) -> dict:
+    html_path = folder / "聊天记录.html"
+    if not html_path.is_file() or _reparse_point(html_path) or not safe_path(root, html_path):
+        raise ValueError("聊天记录.html 不可读")
+    doc = html_path.read_bytes().decode("utf-8")
+    if viewer.DATA_TAG not in doc:
+        raise ValueError("聊天记录.html 缺少聊天数据区")
+    raw_payload = doc.split(viewer.DATA_TAG, 1)[1].split("</script>", 1)[0]
+    parsed = json.loads(raw_payload)
+    if not isinstance(parsed, dict):
+        raise ValueError("聊天记录.html 数据格式错误")
+    items = viewer._messages(parsed.get("messages"))
+    prefix = quote(folder.name, safe="")
+    rows = [_sanitize_html_row(item, folder, prefix) for item in items]
+    title_match = re.search(r"<title>(.*?)</title>", doc, re.S)
+    title = html_lib.unescape(title_match.group(1)).strip() if title_match else ""
+    report = _read_report(root, folder / "验证报告.json")
+    meta = {
+        "chat": title or folder.name,
+        "chat_type": "group" if parsed.get("group") is True else "private",
+    }
+    if isinstance(report, dict):
+        for key in ("range_start_inclusive", "range_end_exclusive", "completeness",
+                    "unresolved_sender_count", "unresolved_reference_count", "media_summary"):
+            if key in report:
+                meta[key] = report[key]
+    validation = _validation_state(report, len(rows))
+    completeness = _completeness(meta, report, rows)
+    image_rows = [row for row in rows if row.get("kind") == "image"]
+    available = sum(1 for row in image_rows if "relative_path" in row)
+    missing = sum(1 for row in image_rows if row.get("archive_missing"))
+    media = meta.get("media_summary") if isinstance(meta.get("media_summary"), dict) else {}
+    stats = {
+        "messages": len(rows),
+        "images_total": len(image_rows),
+        "images_available": available,
+        "images_missing": missing,
+        "other_media": _count(media.get("other_media_not_exported")),
+        "media_missing": 0,
+        "unresolved_senders": _count(meta.get("unresolved_sender_count")),
+        "unresolved_references": _count(meta.get("unresolved_reference_count")),
+        "pending_conflicts": 0,
+    }
+    return {
+        "key": folder.name,
+        "title": title or folder.name,
+        "group": parsed.get("group") is True,
+        "summary": viewer._overview(meta, rows),
+        "range": _range_label(meta, rows),
+        "validation": validation,
+        "completeness": completeness,
+        "stats": stats,
+        "messages": rows,
+    }
+
+
 def _discover(root: Path) -> tuple[list[dict], list[str]]:
     chats: list[dict] = []
     skipped: list[str] = []
@@ -155,10 +273,12 @@ def _discover(root: Path) -> tuple[list[dict], list[str]]:
         if _reparse_point(folder) or not safe_path(root, folder):
             skipped.append(folder.name)
             continue
-        if not (folder / "聊天记录.json").is_file():
+        has_json = (folder / "聊天记录.json").is_file()
+        has_html = (folder / "聊天记录.html").is_file()
+        if not has_json and not has_html:
             continue
         try:
-            chats.append(_load_chat(root, folder))
+            chats.append(_load_chat(root, folder) if has_json else _load_chat_from_html(root, folder))
         except (OSError, UnicodeDecodeError, ValueError, RuntimeError, KeyError, TypeError):
             skipped.append(folder.name)
     active = [chat for chat in chats if chat["messages"]]
@@ -219,7 +339,7 @@ def build_overview(root: Path, output: Path | None = None) -> dict:
     target = _target_path(root, output)
     chats, skipped = _discover(root)
     if not chats:
-        raise NoExportsError("没有找到包含 聊天记录.json 的导出目录")
+        raise NoExportsError("没有找到包含 聊天记录.json 或 聊天记录.html 的导出目录")
     payload = {
         "generated_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
         "totals": _totals(chats),
