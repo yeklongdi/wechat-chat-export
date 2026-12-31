@@ -156,8 +156,10 @@ def test_only_confirmed_group_and_safe_report(account, tmp_path, capsys):
     assert target.main(["--db-dir", str(storage), "--output-root", str(out), "--all-history", "--chat", GROUP]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["messages"] == 2 and result["completeness"] == "complete"
-    data = Path(result["markdown_file"]).read_text(encoding="utf-8")
-    assert "SECRET_BODY" in data and "第二分片" in data and "未选群" not in data
+    md_data = Path(result["markdown_file"]).read_text(encoding="utf-8")
+    html_data = Path(result["html_file"]).read_text(encoding="utf-8")
+    assert "SECRET\\_BODY" in md_data and "第二分片" in md_data and "未选群" not in md_data
+    assert "SECRET_BODY" in html_data and "第二分片" in html_data and "未选群" not in html_data
     assert len([p for p in out.iterdir() if p.is_dir()]) == 1
     assert (out / "全部聊天.html").is_file()
     report = json.loads(Path(result["validation_file"]).read_text(encoding="utf-8"))

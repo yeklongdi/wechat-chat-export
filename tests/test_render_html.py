@@ -316,6 +316,12 @@ def test_structured_new_and_legacy(tmp_path, code, raw, expected):
         assert "PRIVATE_SENTINEL" not in output
         if key == "html_file":
             assert payload(output)[0]["content"] == expected
+        elif key == "markdown_file":
+            import render_markdown as md_viewer
+            expected_md = (md_viewer._escape_md_single_line(expected)
+                           if msg.get("sender_role") == "system"
+                           else md_viewer._escape_md_text(expected))
+            assert expected_md in output
         else:
             assert expected in output
     old = data(dict(local_type=str(code), type=msg["type"], content=raw))

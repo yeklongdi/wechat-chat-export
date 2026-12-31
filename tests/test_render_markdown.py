@@ -67,8 +67,78 @@ def test_markdown_conversation_flow_dates_quotes_forwards_and_cards(tmp_path):
     assert "javascript:alert" not in doc
     assert "**14:20 张三**：[合并转发] 讨论记录（2 条）" in doc
     assert "> **[2026-10-20 08:30] 王五**：原始发言\n> > 引用 赵六：原引用" in doc
-    assert "> **[2026-10-20 08:35] 张三**：[文件] 方案.pdf" in doc
+    assert "> **[2026-10-20 08:35] 张三**：\\[文件\\] 方案.pdf" in doc
     assert "HIDDEN_WXID" not in doc and "HIDDEN_DB" not in doc
+
+
+def test_markdown_escapes_raw_html_comments_and_untrusted_syntax(tmp_path):
+    attack = "<img src=x onerror=alert(1)><!-- ![track](https://evil.invalid/p.png) **bold**"
+    record = sample_data(
+        {"time": "2026-10-22T09:01:00+08:00", "sender": attack, "sender_role": "contact",
+         "type": "文本", "content": attack,
+         "reference": {"display_sender": attack, "content": "<script>alert(1)</script><!--"}},
+        {"time": "2026-10-22T09:02:00+08:00", "sender": "我", "sender_role": "self",
+         "type": "文本", "content": "## 假标题\n后续消息仍然可见"},
+        {"time": "2026-10-22T09:03:00+08:00", "sender": "张三", "sender_role": "contact",
+         "type": "聊天记录", "app_message": {"kind": "chat_history", "title": attack},
+         "forwarded_messages": [
+             {"time": "2026-10-20T08:00:00+08:00", "sender": attack, "type": "文字", "content": attack},
+         ]},
+        title=attack,
+    )
+    doc = md_viewer.render_markdown_document(record, base_dir=tmp_path)
+    assert "<img" not in doc
+    assert "<script" not in doc
+    assert "<!--" not in doc
+    assert "![track](https://evil.invalid/p.png)" not in doc
+    assert "&lt;img" in doc and "&lt;!--" in doc and "&lt;script&gt;" in doc
+    assert "\\## 假标题" in doc
+    assert "后续消息仍然可见" in doc
+
+
+def test_markdown_encodes_link_and_attachment_destinations(tmp_path):
+    files_dir = tmp_path / "media" / "files"
+    files_dir.mkdir(parents=True)
+    attachment = "media/files/report (1).pdf"
+    (tmp_path / attachment).write_bytes(b"%PDF-1.4")
+    card_url = "https://example.invalid/path/a)b(c"
+    record = sample_data(
+        {"time": "2026-10-22T09:10:00+08:00", "sender": "小林", "sender_role": "contact",
+         "type": "链接分享",
+         "app_message": {"kind": "link", "label": "链接分享", "title": "带括号链接", "url": card_url}},
+        {"time": "2026-10-22T09:11:00+08:00", "sender": "小林", "sender_role": "contact",
+         "type": "文件", "content": "[文件] report (1).pdf",
+         "media": [{"id": "m1", "kind": "file", "original_name": "report (1).pdf",
+                    "archive_status": "saved", "playback_status": "not_applicable",
+                    "download_path": attachment, "bytes": 8}]},
+    )
+    doc = md_viewer.render_markdown_document(record, base_dir=tmp_path)
+    assert "[带括号链接](https://example.invalid/path/a%29b%28c)" in doc
+    assert "[report \\(1\\).pdf](media/files/report%20%281%29.pdf)" in doc
+
+
+def test_overview_skips_html_folder_with_malformed_row_time(tmp_path):
+    import render_html as html_viewer
+
+    good_dir = tmp_path / "good_chat"
+    good_dir.mkdir()
+    good_data = sample_data({"time": "2026-10-22T09:00:00+08:00", "sender": "我",
+                             "sender_role": "self", "type": "文本", "content": "正常消息"}, title="正常会话")
+    html_viewer.write_html_from_data(good_data, good_dir / "聊天记录.html")
+
+    bad_dir = tmp_path / "bad_chat"
+    bad_dir.mkdir()
+    bad_data = sample_data({"time": "2026-10-22T09:05:00+08:00", "sender": "我",
+                            "sender_role": "self", "type": "文本", "content": "异常消息"}, title="异常会话")
+    bad_html = html_viewer.write_html_from_data(bad_data, bad_dir / "聊天记录.html")
+    corrupted = bad_html.read_text(encoding="utf-8").replace('"time":"2026-10-22T09:05:00+08:00"', '"time":123', 1)
+    bad_html.write_text(corrupted, encoding="utf-8")
+
+    built = overview.build_overview(tmp_path)
+    assert built["status"] == "complete"
+    assert built["chat_count"] == 1
+    assert built["message_count"] == 1
+    assert built["skipped"] == ["bad_chat"]
 
 
 def test_markdown_standalone_cli_and_overwrite(tmp_path):

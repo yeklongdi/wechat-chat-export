@@ -14,13 +14,57 @@ import render_html as viewer
 
 SHANGHAI = timezone(timedelta(hours=8))
 
+# 转义可能触发原始 HTML、未闭合注释或 Markdown 语法注入的不可信字符。
+_MD_INLINE_RE = re.compile(r"([\\`*_\[\]()~<>])")
+_MD_LINE_PREFIX_RE = re.compile(r"^([ \t]*)(#{1,6}(?=[ \t]|$)|[-+=](?=[ \t]|[-+=]{2,}[ \t]*$)|(\d+)\.(?=[ \t]))")
+_DEST_ENCODE_MAP = str.maketrans({
+    " ": "%20", "\t": "%09", "\n": "%0A", "\r": "%0D",
+    "(": "%28", ")": "%29", "<": "%3C", ">": "%3E",
+    '"': "%22", "'": "%27", "\\": "%5C",
+})
+
 
 def _normalize_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _escape_md_inline(text: str) -> str:
+    """转义不可信聊天文本中的原始 HTML 与 Markdown 内联语法。"""
+    def repl(match: re.Match[str]) -> str:
+        ch = match.group(1)
+        if ch == "<":
+            return "&lt;"
+        if ch == ">":
+            return "&gt;"
+        return "\\" + ch
+
+    return _MD_INLINE_RE.sub(repl, text)
+
+
+def _escape_md_text(text: str) -> str:
+    """转义多行聊天文本，防止原始 HTML 注入、未闭合注释或块级结构伪造。"""
+    normalized = _normalize_newlines(text)
+    escaped_lines = []
+    for line in normalized.split("\n"):
+        safe = _escape_md_inline(line)
+        safe = _MD_LINE_PREFIX_RE.sub(lambda m: f"{m.group(1)}\\{m.group(2)}", safe)
+        escaped_lines.append(safe)
+    return "\n".join(escaped_lines)
+
+
+def _escape_md_single_line(text: str) -> str:
+    """转义标题、发言人等单行不可信文本，去除换行避免伪造新行。"""
+    collapsed = _normalize_newlines(text).replace("\n", " ").strip()
+    return _escape_md_inline(collapsed)
+
+
 def _escape_link_text(text: str) -> str:
-    return text.replace("[", r"\[").replace("]", r"\]").replace("\n", " ").strip()
+    return _escape_md_single_line(text)
+
+
+def _encode_link_dest(dest: str) -> str:
+    """编码 Markdown 链接/图片目标中的括号、空格和尖括号，避免提前截断。"""
+    return dest.strip().translate(_DEST_ENCODE_MAP)
 
 
 def _parse_time_parts(time_text: str, timestamp=None) -> tuple[str, str]:
@@ -47,13 +91,14 @@ def _range_label(meta: dict) -> str:
     start = viewer._text(meta.get("range_start_inclusive")).replace("T", " ").removesuffix("+08:00")
     end = viewer._text(meta.get("range_end_exclusive")).replace("T", " ").removesuffix("+08:00")
     if start or end:
-        return f"{start} 至 {end}（结束时刻不含）"
+        return f"{_escape_md_single_line(start)} 至 {_escape_md_single_line(end)}（结束时刻不含）"
     return "未记录（不推测时间）"
 
 
 def _quote_lines(reference: dict, prefix: str = "> ") -> list[str]:
-    sender = reference.get("display_sender") or reference.get("sender") or "引用来源未知"
-    content = _normalize_newlines(reference.get("content") or "[原消息内容缺失]")
+    sender = _escape_md_single_line(reference.get("display_sender") or reference.get("sender") or "引用来源未知")
+    raw_content = reference.get("content") or "[原消息内容缺失]"
+    content = raw_content if raw_content == "[原消息内容缺失]" else _escape_md_text(raw_content)
     parts = content.split("\n")
     lines = [f"{prefix}引用 {sender}：{parts[0]}"]
     for extra in parts[1:]:
@@ -62,23 +107,23 @@ def _quote_lines(reference: dict, prefix: str = "> ") -> list[str]:
 
 
 def _format_card(row: dict) -> str:
-    label = row.get("type") or "分享卡片"
+    label = _escape_md_single_line(row.get("type") or "分享卡片")
     title = _normalize_newlines(row.get("content") or "").strip()
     desc = _normalize_newlines(row.get("description") or "").strip()
     source = _normalize_newlines(row.get("source") or "").strip()
     url = row.get("url") or ""
     if url:
         link_label = _escape_link_text(title or url)
-        head = f"[{label}] [{link_label}]({url})"
+        head = f"[{label}] [{link_label}]({_encode_link_dest(url)})"
     elif title:
-        head = f"[{label}] {title}"
+        head = f"[{label}] {_escape_md_text(title)}"
     else:
         head = f"[{label}]"
     extras = []
     if desc and desc != title:
-        extras.append(desc)
+        extras.append(_escape_md_single_line(desc))
     if source:
-        extras.append(f"来源：{source}")
+        extras.append(f"来源：{_escape_md_single_line(source)}")
     if extras:
         return head + "\n" + "｜".join(extras)
     return head
@@ -92,9 +137,9 @@ def _format_media_attachments(media_list: list[dict]) -> list[str]:
         download = item.get("download_path") or ""
         status = item.get("archive_status") or ""
         if status == "saved" and download:
-            lines.append(f"> [{kind}] [{_escape_link_text(name)}]({download})")
+            lines.append(f"> [{kind}] [{_escape_link_text(name)}]({_encode_link_dest(download)})")
         else:
-            lines.append(f"> [{kind}] {name}（{status or '未归档'}）")
+            lines.append(f"> [{kind}] {_escape_md_single_line(name)}（{_escape_md_single_line(status or '未归档')}）")
     return lines
 
 
@@ -104,28 +149,30 @@ def _format_body(row: dict) -> str:
         rel = row.get("relative_path") or ""
         label = row.get("content") or "图片"
         if rel:
-            return f"![{_escape_link_text(label)}]({rel})"
-        return label
+            return f"![{_escape_link_text(label)}]({_encode_link_dest(rel)})"
+        return _escape_md_single_line(label)
     if kind == "card":
         return _format_card(row)
-    content = _normalize_newlines(row.get("content") or "")
+    raw_content = _normalize_newlines(row.get("content") or "")
     msg_type = row.get("type") or ""
     if kind in {"other", "call"} and msg_type and msg_type not in {"文本", "文字", "引用消息"}:
-        if not content:
-            return f"[{msg_type}]"
-        if not content.startswith("["):
-            return f"[{msg_type}] {content}"
-    return content
+        safe_type = _escape_md_single_line(msg_type)
+        if not raw_content:
+            return f"[{safe_type}]"
+        if not raw_content.startswith("["):
+            return f"[{safe_type}] {_escape_md_text(raw_content)}"
+    return _escape_md_text(raw_content)
 
 
 def _format_forwarded_entry(entry: dict) -> list[str]:
     date_part, hm_part = _parse_time_parts(entry.get("time", ""), entry.get("timestamp"))
-    time_label = f"{date_part} {hm_part}".strip() if date_part else (hm_part or "时间未知")
-    sender = entry.get("display_sender") or entry.get("sender") or "未记录的发送方"
-    content = _normalize_newlines(entry.get("content") or "")
+    time_label = f"{date_part} {hm_part}".strip() if date_part else (_escape_md_single_line(hm_part) or "时间未知")
+    sender = _escape_md_single_line(entry.get("display_sender") or entry.get("sender") or "未记录的发送方")
+    raw_content = _normalize_newlines(entry.get("content") or "")
     msg_type = entry.get("type") or ""
-    if msg_type and msg_type not in {"文本", "文字"} and content and not content.startswith("["):
-        content = f"[{msg_type}] {content}"
+    content = _escape_md_text(raw_content)
+    if msg_type and msg_type not in {"文本", "文字"} and raw_content and not raw_content.startswith("["):
+        content = f"[{_escape_md_single_line(msg_type)}] {content}"
     parts = content.split("\n")
     lines = [f"> **[{time_label}] {sender}**：{parts[0]}"]
     for extra in parts[1:]:
@@ -143,7 +190,7 @@ def render_markdown_document(data: dict, *, base_dir: Path | None = None) -> str
     meta = viewer._object(data.get("metadata"))
     raw_messages = viewer._messages(data.get("messages"))
     rows = [viewer._entry(item, base_dir) for item in raw_messages]
-    chat_title = viewer._text(meta.get("chat")) or "聊天记录"
+    chat_title = _escape_md_single_line(viewer._text(meta.get("chat")) or "聊天记录")
     expanded_count = sum(len(row.get("forwarded_messages", [])) for row in rows)
     count_summary = f"{len(rows)} 条" + (f"（含合并转发内展开 {expanded_count} 条）" if expanded_count else "")
 
@@ -170,12 +217,12 @@ def render_markdown_document(data: dict, *, base_dir: Path | None = None) -> str
             lines.append("")
             current_date = section_date
 
-        time_label = hm_part or ("时间未知" if raw.get("time_unknown") else "")
-        sender = row.get("display_sender") or row.get("sender") or "未记录的发送方"
+        time_label = _escape_md_single_line(hm_part) or ("时间未知" if raw.get("time_unknown") else "")
+        sender = _escape_md_single_line(row.get("display_sender") or row.get("sender") or "未记录的发送方")
         kind = row.get("kind")
 
         if kind == "system":
-            sys_body = _normalize_newlines(row.get("content") or "[系统消息]").replace("\n", " ")
+            sys_body = _escape_md_single_line(row.get("content") or "[系统消息]")
             prefix = f"- *{time_label}* " if time_label else "- "
             lines.append(f"{prefix}[系统] {sys_body}")
             lines.append("")
@@ -185,7 +232,7 @@ def render_markdown_document(data: dict, *, base_dir: Path | None = None) -> str
 
         if kind == "forward":
             sub_items = row.get("forwarded_messages") or []
-            title = _normalize_newlines(row.get("content") or "聊天记录").replace("\n", " ")
+            title = _escape_md_single_line(row.get("content") or "聊天记录")
             lines.append(f"{header_prefix}：[合并转发] {title}（{len(sub_items)} 条）")
             for sub in sub_items:
                 lines.extend(_format_forwarded_entry(sub))

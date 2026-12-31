@@ -148,10 +148,36 @@ def _load_chat(root: Path, folder: Path) -> dict:
     }
 
 
+def _require_str_field(obj: dict, key: str, *, default: str | None = None) -> None:
+    if key not in obj or obj[key] is None:
+        if default is not None:
+            obj[key] = default
+        return
+    if not isinstance(obj[key], str):
+        raise ValueError(f"消息字段 {key} 必须为字符串")
+
+
 def _sanitize_html_row(row: dict, folder: Path, prefix: str) -> dict:
-    """复核从单会话 HTML 提取的消息，拒绝不安全的本地资源路径并加上目录前缀。"""
+    """复核从单会话 HTML 提取的消息字段类型与资源路径，拒绝畸形记录并加上目录前缀。"""
     viewer._object(row)
     cleaned = dict(row)
+    _require_str_field(cleaned, "time", default="")
+    for key in ("kind", "type", "sender", "display_sender", "content", "server_id",
+                "description", "source", "url"):
+        _require_str_field(cleaned, key)
+    if "mine" in cleaned and not isinstance(cleaned["mine"], bool):
+        raise ValueError("消息字段 mine 必须为布尔值")
+    if "reference" in cleaned and cleaned["reference"] is not None:
+        ref = viewer._object(cleaned["reference"])
+        for key in ("display_sender", "sender", "content", "svrid"):
+            _require_str_field(ref, key)
+    if "forwarded_messages" in cleaned and cleaned["forwarded_messages"] is not None:
+        forwarded = viewer._messages(cleaned["forwarded_messages"])
+        for entry in forwarded:
+            viewer._object(entry)
+            _require_str_field(entry, "time")
+            for key in ("type", "sender", "display_sender", "content"):
+                _require_str_field(entry, key)
     rel = cleaned.get("relative_path")
     if rel is not None:
         if isinstance(rel, str) and viewer._available(rel, folder):
@@ -161,12 +187,14 @@ def _sanitize_html_row(row: dict, folder: Path, prefix: str) -> dict:
             if cleaned.get("kind") == "image":
                 cleaned["content"] = "[图片(本地缺失)]"
                 cleaned["archive_missing"] = True
-    raw_media = cleaned.get("media")
-    if isinstance(raw_media, list):
+    if "media" in cleaned and cleaned["media"] is not None:
+        raw_media = cleaned["media"]
+        if not isinstance(raw_media, list):
+            raise ValueError("消息字段 media 必须为列表")
         safe_media = []
         for entry in raw_media:
             if not isinstance(entry, dict):
-                continue
+                raise ValueError("媒体条目格式错误")
             item = dict(entry)
             for key in ("download_path", "playback_path"):
                 val = item.get(key)
